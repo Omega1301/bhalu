@@ -20,7 +20,6 @@ def run_web():
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     server.serve_forever()
 
-# Start web server first so Render switches traffic and kills the old container cleanly
 threading.Thread(target=run_web, daemon=True).start()
 time.sleep(20)
 
@@ -46,31 +45,18 @@ def is_admin(chat_id, user_id):
     except Exception:
         return False
 
-def classify_link(message):
-    """Returns 'telegram', 'external', or None"""
-    text = (message.text or "") + " " + (message.caption or "")
-    entities = (message.entities or []) + (message.caption_entities or [])
+def has_any_link(message):
+    """Detects Telegram links, @mentions, or external URLs in text."""
+    text = message.text or ""
+    entities = message.entities or []
     lower_text = text.lower()
 
-    # Check Telegram links / mentions first -> direct block
-    if any(k in lower_text for k in ['t.me/', 'telegram.me/', 'telegram.dog/', '@']):
-        return 'telegram'
+    if any(k in lower_text for k in ['t.me/', 'telegram.me/', 'telegram.dog/', 'http://', 'https://', 'www.', '@']):
+        return True
     for ent in entities:
-        if ent.type == 'mention':
-            return 'telegram'
-        if ent.type == 'text_link' and ent.url:
-            u = ent.url.lower()
-            if any(k in u for k in ['t.me/', 'telegram.me/', 'telegram.dog/']):
-                return 'telegram'
-
-    # Check external (non-Telegram) links -> admin approval
-    for ent in entities:
-        if ent.type in ['url', 'text_link']:
-            return 'external'
-    if any(k in lower_text for k in ['http://', 'https://', 'www.']):
-        return 'external'
-
-    return None
+        if ent.type in ['url', 'text_link', 'mention']:
+            return True
+    return False
 
 def auto_delete(chat_id, message_id, delay=6):
     def task():
@@ -87,7 +73,6 @@ def register_topic(thread_id, name):
         topic_map[thread_id] = clean_name
         topic_id_by_name[clean_name] = thread_id
 
-# Auto-detect Channel ID & Last Message ID when any channel post is forwarded to Bhalu in DM
 @bot.message_handler(chat_types=['private'], content_types=['video', 'photo', 'document', 'text', 'animation', 'audio'])
 def dm_forward_detector(message):
     f_chat = getattr(message, 'forward_from_chat', None)
@@ -104,13 +89,13 @@ def dm_forward_detector(message):
             parse_mode="Markdown"
         )
     else:
-        bot.reply_to(message, "ℹ️ Apne 10K+ videos wale channel ki **sabse aakhiri post** mujhe yahan forward karo, main uska ID nikal dunga!")
+        bot.reply_to(message, "ℹ️ Apne channel ki sabse aakhiri post mujhe yahan forward karo, main uska ID nikal dunga!")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith(("approve_", "reject_")))
 def handle_link_verification(call):
     chat_id = call.message.chat.id
     if not is_admin(chat_id, call.from_user.id):
-        bot.answer_callback_query(call.id, "❌ Sirf Admin verify kar sakta hai!", show_alert=True)
+        bot.answer_callback_query(call.id, "❌ Sirf Admin approve kar sakta hai!", show_alert=True)
         return
 
     action, req_id = call.data.split("_", 1)
@@ -127,7 +112,7 @@ def handle_link_verification(call):
     if action == "approve":
         bot.send_message(
             chat_id,
-            f"✅ Verified Link (by {data['sender_name']}):\n{data['text']}",
+            f"✅ Approved Message (by {data['sender_name']}):\n{data['text']}",
             message_thread_id=data['thread_id']
         )
         bot.answer_callback_query(call.id, "✅ Link Approve ho gaya!")
@@ -203,7 +188,7 @@ def start_transfer_cmd(message):
     if len(parts) != 4:
         bot.reply_to(
             message,
-            "❌ Sahi format:\n`/transfer <channel_id> <start_id> <end_id>`\nExample: `/transfer -1001234567890 1 10500`",
+            "❌ Sahi format:\n`/transfer <channel_id> <start_id> <end_id>`",
             parse_mode="Markdown"
         )
         return
@@ -223,7 +208,6 @@ def start_transfer_cmd(message):
         f"🚀 **Bulk Transfer Shuru!**\n"
         f"• Source: `{source_channel}`\n"
         f"• Range: `{start_id}` se `{end_id}`\n"
-        f"• Rules: No Caption, No Duplicate, >20m → Long videos, ≤20m → Videos, Photo → Pics\n"
         f"• Rokne ke liye `/stoptransfer` aur check karne ke liye `/status` likhein.",
         parse_mode="Markdown"
     )
@@ -313,6 +297,7 @@ def manage_group(message):
     user_id = user.id
     sender_name = user.first_name or "Member"
 
+    # Register topic names dynamically
     if message.content_type == 'forum_topic_created':
         register_topic(thread_id, message.forum_topic_created.name)
         return
@@ -325,60 +310,11 @@ def manage_group(message):
     admin = is_admin(chat_id, user_id)
     current_topic = topic_map.get(thread_id, "") if thread_id else ""
 
-    if current_topic == "pics" and message.content_type != 'photo':
-        try:
-            bot.delete_message(chat_id, message.message_id)
-        except Exception:
-            pass
-        return
-
-    if current_topic in ["videos", "long videos"] and message.content_type != 'video':
-        try:
-            bot.delete_message(chat_id, message.message_id)
-        except Exception:
-            pass
-        return
-
-    if not admin:
-        link_type = classify_link(message)
-        if link_type == 'telegram':
-            try:
-                bot.delete_message(chat_id, message.message_id)
-            except Exception:
-                pass
-            return
-        elif link_type == 'external':
-            raw_text = message.text or message.caption or ""
-            try:
-                bot.delete_message(chat_id, message.message_id)
-            except Exception:
-                pass
-
-            if raw_text.strip():
-                link_counter += 1
-                req_id = str(link_counter)
-                pending_links[req_id] = {
-                    'text': raw_text,
-                    'sender_name': sender_name,
-                    'thread_id': thread_id
-                }
-                markup = InlineKeyboardMarkup()
-                markup.row(
-                    InlineKeyboardButton("✅ Approve", callback_data=f"approve_{req_id}"),
-                    InlineKeyboardButton("❌ Reject", callback_data=f"reject_{req_id}")
-                )
-                bot.send_message(
-                    chat_id,
-                    f"🔗 **{sender_name}** ne ek link bheja hai.\nAdmin verify karein:\n`{raw_text}`",
-                    parse_mode="Markdown",
-                    reply_markup=markup,
-                    message_thread_id=thread_id
-                )
-            return
-
+    # 1. PHOTO AUTO-SORTING & CAPTION/LINK STRIPPING (Anywhere in group, including General)
     if message.content_type == 'photo':
         unique_id = message.photo[-1].file_unique_id
         file_id = message.photo[-1].file_id
+        target_tid = topic_id_by_name.get("pics", thread_id)
 
         if unique_id in seen_media:
             try:
@@ -389,17 +325,26 @@ def manage_group(message):
 
         seen_media.add(unique_id)
 
-        if message.caption:
+        # If posted in wrong topic/General OR has caption/link OR is forwarded -> repost clean in Pics
+        is_forwarded = bool(getattr(message, 'forward_date', None) or getattr(message, 'forward_origin', None))
+        if (target_tid and thread_id != target_tid) or message.caption or is_forwarded:
             try:
                 bot.delete_message(chat_id, message.message_id)
-                bot.send_photo(chat_id, file_id, message_thread_id=thread_id)
+                bot.send_photo(chat_id, file_id, message_thread_id=target_tid)
             except Exception:
                 pass
-            return
+        return
 
-    elif message.content_type == 'video':
+    # 2. VIDEO AUTO-SORTING BY DURATION & CAPTION/LINK STRIPPING (Anywhere in group, including General)
+    if message.content_type == 'video':
         unique_id = message.video.file_unique_id
         file_id = message.video.file_id
+        duration = message.video.duration or 0
+
+        if duration > 1200:
+            target_tid = topic_id_by_name.get("long videos", thread_id)
+        else:
+            target_tid = topic_id_by_name.get("videos", thread_id)
 
         if unique_id in seen_media:
             try:
@@ -410,14 +355,55 @@ def manage_group(message):
 
         seen_media.add(unique_id)
 
-        if message.caption:
+        # If posted in wrong topic/General OR has caption/link OR is forwarded -> repost clean in right topic
+        is_forwarded = bool(getattr(message, 'forward_date', None) or getattr(message, 'forward_origin', None))
+        if (target_tid and thread_id != target_tid) or message.caption or is_forwarded:
             try:
                 bot.delete_message(chat_id, message.message_id)
-                bot.send_video(chat_id, file_id, message_thread_id=thread_id)
+                bot.send_video(chat_id, file_id, message_thread_id=target_tid)
             except Exception:
                 pass
-            return
+        return
 
+    # 3. MEDIA-ONLY TOPICS GUARD (Delete non-photo/non-video messages like text/stickers in media topics)
+    if current_topic in ["pics", "videos", "long videos"]:
+        try:
+            bot.delete_message(chat_id, message.message_id)
+        except Exception:
+            pass
+        return
+
+    # 4. LINK APPROVAL SYSTEM FOR NON-ADMIN TEXT MESSAGES (Telegram links + External links)
+    if not admin and message.content_type == 'text' and has_any_link(message):
+        raw_text = message.text or ""
+        try:
+            bot.delete_message(chat_id, message.message_id)
+        except Exception:
+            pass
+
+        if raw_text.strip():
+            link_counter += 1
+            req_id = str(link_counter)
+            pending_links[req_id] = {
+                'text': raw_text,
+                'sender_name': sender_name,
+                'thread_id': thread_id
+            }
+            markup = InlineKeyboardMarkup()
+            markup.row(
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{req_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{req_id}")
+            )
+            bot.send_message(
+                chat_id,
+                f"🔗 **{sender_name}** ne ek link bheja hai.\nAdmin approve karein:\n`{raw_text}`",
+                parse_mode="Markdown",
+                reply_markup=markup,
+                message_thread_id=thread_id
+            )
+        return
+
+    # 5. ANTI-SPAM (Repeated text messages by non-admins)
     if not admin and message.content_type == 'text':
         clean_text = message.text.strip().lower()
         last_text = user_last_text.get(user_id)
