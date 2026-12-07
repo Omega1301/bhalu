@@ -8,7 +8,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-BOT_TOKEN = "9230609618:AAGI-Qkcie1icJrkGkpq8bDEL4YV8TPeBxA"
+BOT_TOKEN = "9046829605:AAHLzlSQjYiVQBM553q6rPr_BCR2G35nqsk"
 RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://bhalu.onrender.com")
 SEEN_FILE = "seen_media.json"
 
