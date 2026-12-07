@@ -5,7 +5,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-BOT_TOKEN = "9230609618:AAENSIiN8g6E8QQBkYgCS9XtEJZyT01kCtc"
+BOT_TOKEN = "9230609618:AAGI-Qkcie1icJrkGkpq8bDEL4YV8TPeBxA"
 
 bot = telebot.TeleBot(BOT_TOKEN)
 bot.remove_webhook()
