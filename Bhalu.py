@@ -11,12 +11,16 @@ bot = telebot.TeleBot(BOT_TOKEN)
 bot.remove_webhook()
 time.sleep(2)
 
-topic_map = {}
+topic_map = {}         # thread_id -> topic_name
+topic_id_by_name = {}  # topic_name -> thread_id
 seen_media = set()
 user_last_text = {}
 user_spam_count = {}
 pending_links = {}
 link_counter = 0
+
+transfer_active = False
+transfer_stats = {"sent": 0, "skipped": 0, "current": 0, "end": 0}
 
 def is_admin(chat_id, user_id):
     try:
@@ -25,16 +29,31 @@ def is_admin(chat_id, user_id):
     except Exception:
         return False
 
-def has_link(message):
+def classify_link(message):
+    """Returns 'telegram', 'external', or None"""
     text = (message.text or "") + " " + (message.caption or "")
     entities = (message.entities or []) + (message.caption_entities or [])
-    for ent in entities:
-        if ent.type in ['url', 'text_link', 'mention']:
-            return True
     lower_text = text.lower()
-    if any(k in lower_text for k in ['http://', 'https://', 't.me/', 'telegram.me/', 'www.', '@']):
-        return True
-    return False
+
+    # Check Telegram links / mentions first -> direct block
+    if any(k in lower_text for k in ['t.me/', 'telegram.me/', 'telegram.dog/', '@']):
+        return 'telegram'
+    for ent in entities:
+        if ent.type == 'mention':
+            return 'telegram'
+        if ent.type == 'text_link' and ent.url:
+            u = ent.url.lower()
+            if any(k in u for k in ['t.me/', 'telegram.me/', 'telegram.dog/']):
+                return 'telegram'
+
+    # Check external (non-Telegram) links -> admin approval
+    for ent in entities:
+        if ent.type in ['url', 'text_link']:
+            return 'external'
+    if any(k in lower_text for k in ['http://', 'https://', 'www.']):
+        return 'external'
+
+    return None
 
 def auto_delete(chat_id, message_id, delay=6):
     def task():
@@ -44,6 +63,31 @@ def auto_delete(chat_id, message_id, delay=6):
         except Exception:
             pass
     threading.Thread(target=task, daemon=True).start()
+
+def register_topic(thread_id, name):
+    if thread_id and name:
+        clean_name = name.strip().lower()
+        topic_map[thread_id] = clean_name
+        topic_id_by_name[clean_name] = thread_id
+
+# Auto-detect Channel ID & Last Message ID when any channel post is forwarded to Bhalu in DM
+@bot.message_handler(chat_types=['private'], content_types=['video', 'photo', 'document', 'text', 'animation', 'audio'])
+def dm_forward_detector(message):
+    f_chat = getattr(message, 'forward_from_chat', None)
+    f_msg_id = getattr(message, 'forward_from_message_id', None)
+    if f_chat and f_chat.type == 'channel' and f_msg_id:
+        bot.reply_to(
+            message,
+            f"✅ **Channel Detected!**\n"
+            f"• Channel Name: `{f_chat.title}`\n"
+            f"• Channel ID: `{f_chat.id}`\n"
+            f"• Last Message ID: `{f_msg_id}`\n\n"
+            f"Ab apne group mein jaakar yeh command bhej do:\n"
+            f"`/transfer {f_chat.id} 1 {f_msg_id}`",
+            parse_mode="Markdown"
+        )
+    else:
+        bot.reply_to(message, "ℹ️ Apne 10K+ videos wale channel ki **sabse aakhiri post** mujhe yahan forward karo, main uska ID nikal dunga!")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith(("approve_", "reject_")))
 def handle_link_verification(call):
@@ -93,6 +137,149 @@ def reset_user(message):
         except Exception:
             pass
 
+@bot.message_handler(commands=['stoptransfer'])
+def stop_transfer_cmd(message):
+    global transfer_active
+    if not is_admin(message.chat.id, message.from_user.id):
+        return
+    if transfer_active:
+        transfer_active = False
+        bot.reply_to(message, "🛑 Bulk transfer roka ja raha hai...")
+    else:
+        bot.reply_to(message, "ℹ️ Abhi koi transfer nahi chal raha hai.")
+
+@bot.message_handler(commands=['status'])
+def transfer_status_cmd(message):
+    if not is_admin(message.chat.id, message.from_user.id):
+        return
+    topics_ready = [t for t in ["pics", "videos", "long videos"] if t in topic_id_by_name]
+    status_text = (
+        f"📊 **Bhalu Transfer Status**\n"
+        f"• Active: {'✅ Haan' if transfer_active else '❌ Nahi'}\n"
+        f"• Progress: `{transfer_stats['current']} / {transfer_stats['end']}`\n"
+        f"• Sent: `{transfer_stats['sent']}` | Skipped (Dup): `{transfer_stats['skipped']}`\n"
+        f"• Detected Topics: `{', '.join(topics_ready) if topics_ready else 'None'}`"
+    )
+    bot.reply_to(message, status_text, parse_mode="Markdown")
+
+@bot.message_handler(commands=['transfer'])
+def start_transfer_cmd(message):
+    global transfer_active, transfer_stats
+    chat_id = message.chat.id
+    if not is_admin(chat_id, message.from_user.id):
+        return
+
+    if transfer_active:
+        bot.reply_to(message, "⚠️ Ek transfer pehle se chal raha hai! Pehle `/stoptransfer` karein.", parse_mode="Markdown")
+        return
+
+    missing_topics = [t for t in ["pics", "videos", "long videos"] if t not in topic_id_by_name]
+    if missing_topics:
+        bot.reply_to(
+            message,
+            f"⚠️ Pehle in topics mein ek-ek message bhejein taaki bot unhe pehchan le:\n`{', '.join(missing_topics)}`",
+            parse_mode="Markdown"
+        )
+        return
+
+    parts = message.text.split()
+    if len(parts) != 4:
+        bot.reply_to(
+            message,
+            "❌ Sahi format:\n`/transfer <channel_id> <start_id> <end_id>`\nExample: `/transfer -1001234567890 1 10500`",
+            parse_mode="Markdown"
+        )
+        return
+
+    try:
+        source_channel = int(parts[1])
+        start_id = int(parts[2])
+        end_id = int(parts[3])
+    except ValueError:
+        bot.reply_to(message, "❌ Channel ID, Start ID aur End ID sirf numbers hone chahiye.")
+        return
+
+    transfer_active = True
+    transfer_stats = {"sent": 0, "skipped": 0, "current": start_id, "end": end_id}
+    bot.reply_to(
+        message,
+        f"🚀 **Bulk Transfer Shuru!**\n"
+        f"• Source: `{source_channel}`\n"
+        f"• Range: `{start_id}` se `{end_id}`\n"
+        f"• Rules: No Caption, No Duplicate, >20m → Long videos, ≤20m → Videos, Photo → Pics\n"
+        f"• Rokne ke liye `/stoptransfer` aur check karne ke liye `/status` likhein.",
+        parse_mode="Markdown"
+    )
+
+    def worker():
+        global transfer_active
+        pics_tid = topic_id_by_name["pics"]
+        vids_tid = topic_id_by_name["videos"]
+        long_tid = topic_id_by_name["long videos"]
+
+        for msg_id in range(start_id, end_id + 1):
+            if not transfer_active:
+                break
+            transfer_stats["current"] = msg_id
+            try:
+                temp_msg = bot.forward_message(chat_id, source_channel, msg_id, disable_notification=True)
+                try:
+                    bot.delete_message(chat_id, temp_msg.message_id)
+                except Exception:
+                    pass
+
+                if temp_msg.content_type == 'video':
+                    uid = temp_msg.video.file_unique_id
+                    fid = temp_msg.video.file_id
+                    duration = temp_msg.video.duration or 0
+
+                    if uid in seen_media:
+                        transfer_stats["skipped"] += 1
+                    else:
+                        seen_media.add(uid)
+                        target_tid = long_tid if duration > 1200 else vids_tid
+                        bot.send_video(chat_id, fid, message_thread_id=target_tid, disable_notification=True)
+                        transfer_stats["sent"] += 1
+                        time.sleep(3.5)
+
+                elif temp_msg.content_type == 'photo':
+                    uid = temp_msg.photo[-1].file_unique_id
+                    fid = temp_msg.photo[-1].file_id
+
+                    if uid in seen_media:
+                        transfer_stats["skipped"] += 1
+                    else:
+                        seen_media.add(uid)
+                        bot.send_photo(chat_id, fid, message_thread_id=pics_tid, disable_notification=True)
+                        transfer_stats["sent"] += 1
+                        time.sleep(3.0)
+
+                else:
+                    time.sleep(0.4)
+
+            except telebot.apihelper.ApiTelegramException as e:
+                if e.error_code == 429:
+                    retry_after = int(e.result_json.get("parameters", {}).get("retry_after", 15))
+                    time.sleep(retry_after + 2)
+                else:
+                    time.sleep(0.3)
+            except Exception:
+                time.sleep(0.5)
+
+        was_stopped = not transfer_active
+        transfer_active = False
+        summary = (
+            f"{'🛑 **Transfer Roka Gaya**' if was_stopped else '✅ **Bulk Transfer Poora Hua!**'}\n"
+            f"• Total Sent: `{transfer_stats['sent']}`\n"
+            f"• Duplicates Skipped: `{transfer_stats['skipped']}`"
+        )
+        try:
+            bot.send_message(chat_id, summary, parse_mode="Markdown")
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+
 @bot.message_handler(func=lambda message: True, content_types=[
     'text', 'photo', 'video', 'audio', 'document', 'sticker', 'voice',
     'video_note', 'animation', 'location', 'contact', 'poll',
@@ -110,13 +297,13 @@ def manage_group(message):
     sender_name = user.first_name or "Member"
 
     if message.content_type == 'forum_topic_created':
-        topic_map[thread_id] = message.forum_topic_created.name.lower()
+        register_topic(thread_id, message.forum_topic_created.name)
         return
     if message.content_type == 'forum_topic_edited' and message.forum_topic_edited.name:
-        topic_map[thread_id] = message.forum_topic_edited.name.lower()
+        register_topic(thread_id, message.forum_topic_edited.name)
         return
     if message.reply_to_message and message.reply_to_message.forum_topic_created:
-        topic_map[thread_id] = message.reply_to_message.forum_topic_created.name.lower()
+        register_topic(thread_id, message.reply_to_message.forum_topic_created.name)
 
     admin = is_admin(chat_id, user_id)
     current_topic = topic_map.get(thread_id, "") if thread_id else ""
@@ -135,34 +322,42 @@ def manage_group(message):
             pass
         return
 
-    if not admin and has_link(message):
-        raw_text = message.text or message.caption or ""
-        try:
-            bot.delete_message(chat_id, message.message_id)
-        except Exception:
-            pass
+    if not admin:
+        link_type = classify_link(message)
+        if link_type == 'telegram':
+            try:
+                bot.delete_message(chat_id, message.message_id)
+            except Exception:
+                pass
+            return
+        elif link_type == 'external':
+            raw_text = message.text or message.caption or ""
+            try:
+                bot.delete_message(chat_id, message.message_id)
+            except Exception:
+                pass
 
-        if raw_text.strip():
-            link_counter += 1
-            req_id = str(link_counter)
-            pending_links[req_id] = {
-                'text': raw_text,
-                'sender_name': sender_name,
-                'thread_id': thread_id
-            }
-            markup = InlineKeyboardMarkup()
-            markup.row(
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{req_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{req_id}")
-            )
-            bot.send_message(
-                chat_id,
-                f"🔗 **{sender_name}** ne ek link bheja hai.\nAdmin verify karein:\n`{raw_text}`",
-                parse_mode="Markdown",
-                reply_markup=markup,
-                message_thread_id=thread_id
-            )
-        return
+            if raw_text.strip():
+                link_counter += 1
+                req_id = str(link_counter)
+                pending_links[req_id] = {
+                    'text': raw_text,
+                    'sender_name': sender_name,
+                    'thread_id': thread_id
+                }
+                markup = InlineKeyboardMarkup()
+                markup.row(
+                    InlineKeyboardButton("✅ Approve", callback_data=f"approve_{req_id}"),
+                    InlineKeyboardButton("❌ Reject", callback_data=f"reject_{req_id}")
+                )
+                bot.send_message(
+                    chat_id,
+                    f"🔗 **{sender_name}** ne ek link bheja hai.\nAdmin verify karein:\n`{raw_text}`",
+                    parse_mode="Markdown",
+                    reply_markup=markup,
+                    message_thread_id=thread_id
+                )
+            return
 
     if message.content_type == 'photo':
         unique_id = message.photo[-1].file_unique_id
@@ -187,13 +382,24 @@ def manage_group(message):
 
     elif message.content_type == 'video':
         unique_id = message.video.file_unique_id
+        file_id = message.video.file_id
+
         if unique_id in seen_media:
             try:
                 bot.delete_message(chat_id, message.message_id)
             except Exception:
                 pass
             return
+
         seen_media.add(unique_id)
+
+        if message.caption:
+            try:
+                bot.delete_message(chat_id, message.message_id)
+                bot.send_video(chat_id, file_id, message_thread_id=thread_id)
+            except Exception:
+                pass
+            return
 
     if not admin and message.content_type == 'text':
         clean_text = message.text.strip().lower()
