@@ -8,6 +8,8 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 BOT_TOKEN = "9230609618:AAENSIiN8g6E8QQBkYgCS9XtEJZyT01kCtc"
 
 bot = telebot.TeleBot(BOT_TOKEN)
+bot.remove_webhook()
+time.sleep(2)
 
 topic_map = {}
 seen_media = set()
@@ -107,7 +109,6 @@ def manage_group(message):
     user_id = user.id
     sender_name = user.first_name or "Member"
 
-    # Topic naam record karna
     if message.content_type == 'forum_topic_created':
         topic_map[thread_id] = message.forum_topic_created.name.lower()
         return
@@ -120,7 +121,6 @@ def manage_group(message):
     admin = is_admin(chat_id, user_id)
     current_topic = topic_map.get(thread_id, "") if thread_id else ""
 
-    # 1. Topic Rules Check (Pics / Videos / Long videos)
     if current_topic == "pics" and message.content_type != 'photo':
         try:
             bot.delete_message(chat_id, message.message_id)
@@ -135,7 +135,6 @@ def manage_group(message):
             pass
         return
 
-    # 2. Link Verification System (Non-admins ke liye)
     if not admin and has_link(message):
         raw_text = message.text or message.caption or ""
         try:
@@ -165,7 +164,6 @@ def manage_group(message):
             )
         return
 
-    # 3. Duplicate Photo / Video (Sirf media delete hogi, koi warning/ban nahi)
     if message.content_type == 'photo':
         unique_id = message.photo[-1].file_unique_id
         file_id = message.photo[-1].file_id
@@ -179,7 +177,6 @@ def manage_group(message):
 
         seen_media.add(unique_id)
 
-        # Photo ka caption hatana
         if message.caption:
             try:
                 bot.delete_message(chat_id, message.message_id)
@@ -198,7 +195,6 @@ def manage_group(message):
             return
         seen_media.add(unique_id)
 
-    # 4. Same Text Spam (1, 2, 3 Warning -> 4th baar par Ban)
     if not admin and message.content_type == 'text':
         clean_text = message.text.strip().lower()
         last_text = user_last_text.get(user_id)
@@ -236,7 +232,6 @@ def manage_group(message):
             user_last_text[user_id] = clean_text
             user_spam_count[user_id] = 0
 
-# Render ke liye dummy web server taaki port timeout error na aaye
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -248,4 +243,8 @@ class HealthHandler(BaseHTTPRequestHandler):
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    
+    server.serve_forever()
+
+threading.Thread(target=run_web, daemon=True).start()
+print("Bhalu started successfully!", flush=True)
+bot.infinity_polling(skip_pending=True)
