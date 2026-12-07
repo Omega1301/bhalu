@@ -7,6 +7,23 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 BOT_TOKEN = "9230609618:AAGI-Qkcie1icJrkGkpq8bDEL4YV8TPeBxA"
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bhalu is alive!")
+    def log_message(self, format, *args):
+        pass
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+# Start web server first so Render switches traffic and kills the old container cleanly
+threading.Thread(target=run_web, daemon=True).start()
+time.sleep(20)
+
 bot = telebot.TeleBot(BOT_TOKEN)
 bot.remove_webhook()
 time.sleep(2)
@@ -438,19 +455,5 @@ def manage_group(message):
             user_last_text[user_id] = clean_text
             user_spam_count[user_id] = 0
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bhalu is alive!")
-    def log_message(self, format, *args):
-        pass
-
-def run_web():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    server.serve_forever()
-
-threading.Thread(target=run_web, daemon=True).start()
 print("Bhalu started successfully!", flush=True)
 bot.infinity_polling(skip_pending=True)
