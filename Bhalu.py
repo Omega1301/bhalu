@@ -1,11 +1,16 @@
 import os
+import json
 import time
 import threading
+import urllib.request
+import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 BOT_TOKEN = "9230609618:AAGI-Qkcie1icJrkGkpq8bDEL4YV8TPeBxA"
+RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://bhalu.onrender.com")
+SEEN_FILE = "seen_media.json"
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -20,7 +25,17 @@ def run_web():
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     server.serve_forever()
 
+def keep_alive():
+    """Pings Render URL every 5 mins so the free instance never sleeps mid-transfer."""
+    while True:
+        time.sleep(300)
+        try:
+            urllib.request.urlopen(RENDER_URL, timeout=10)
+        except Exception:
+            pass
+
 threading.Thread(target=run_web, daemon=True).start()
+threading.Thread(target=keep_alive, daemon=True).start()
 time.sleep(20)
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -29,7 +44,6 @@ time.sleep(2)
 
 topic_map = {}         # thread_id -> topic_name
 topic_id_by_name = {}  # topic_name -> thread_id
-seen_media = set()
 user_last_text = {}
 user_spam_count = {}
 pending_links = {}
@@ -37,6 +51,84 @@ link_counter = 0
 
 transfer_active = False
 transfer_stats = {"sent": 0, "skipped": 0, "current": 0, "end": 0}
+
+LANG_ALIASES = {
+    "hindi": "hi", "hi": "hi",
+    "english": "en", "en": "en", "eng": "en",
+    "punjabi": "pa", "pa": "pa",
+    "urdu": "ur", "ur": "ur",
+    "spanish": "es", "es": "es",
+    "french": "fr", "fr": "fr",
+    "german": "de", "de": "de",
+    "russian": "ru", "ru": "ru",
+    "arabic": "ar", "ar": "ar",
+    "bengali": "bn", "bn": "bn",
+    "tamil": "ta", "ta": "ta",
+    "telugu": "te", "te": "te",
+    "marathi": "mr", "mr": "mr",
+    "gujarati": "gu", "gu": "gu"
+}
+
+def translate_text(text, target_lang="hi"):
+    """Translates text into target_lang using free Google Translate endpoint."""
+    code = LANG_ALIASES.get(target_lang.lower().strip(), target_lang.lower().strip())
+    url = (
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl="
+        + urllib.parse.quote(code)
+        + "&dt=t&q="
+        + urllib.parse.quote(text)
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        translated = "".join(part[0] for part in data[0] if part[0])
+        detected_src = data[2] if len(data) > 2 else "auto"
+        return translated, detected_src, code
+
+def load_seen():
+    if os.path.exists(SEEN_FILE):
+        try:
+            with open(SEEN_FILE, "r") as f:
+                return set(json.load(f))
+        except Exception:
+            pass
+    return set()
+
+def save_seen():
+    try:
+        with open(SEEN_FILE, "w") as f:
+            json.dump(list(seen_media), f)
+    except Exception:
+        pass
+
+seen_media = load_seen()
+
+def get_media_keys(msg):
+    """3-Layer Fingerprint: catches exact files, re-uploads, and slightly re-compressed copies."""
+    keys = []
+    if msg.content_type == 'video' and msg.video:
+        v = msg.video
+        keys.append(f"uid:{v.file_unique_id}")
+        if v.duration and v.file_size:
+            keys.append(f"v_exact:{v.duration}:{v.file_size}:{v.width}x{v.height}")
+            approx_kb = round((v.file_size / 1024) / 150)
+            keys.append(f"v_fuzzy:{v.duration}:{v.width}x{v.height}:{approx_kb}")
+    elif msg.content_type == 'photo' and msg.photo:
+        p = msg.photo[-1]
+        keys.append(f"uid:{p.file_unique_id}")
+        if p.file_size:
+            keys.append(f"p_exact:{p.file_size}:{p.width}x{p.height}")
+    return keys
+
+def is_duplicate_and_mark(msg):
+    keys = get_media_keys(msg)
+    if any(k in seen_media for k in keys):
+        return True
+    for k in keys:
+        seen_media.add(k)
+    if len(seen_media) % 20 == 0:
+        save_seen()
+    return False
 
 def is_admin(chat_id, user_id):
     try:
@@ -46,7 +138,6 @@ def is_admin(chat_id, user_id):
         return False
 
 def has_any_link(message):
-    """Detects Telegram links, @mentions, or external URLs in text."""
     text = message.text or ""
     entities = message.entities or []
     lower_text = text.lower()
@@ -72,6 +163,61 @@ def register_topic(thread_id, name):
         clean_name = name.strip().lower()
         topic_map[thread_id] = clean_name
         topic_id_by_name[clean_name] = thread_id
+
+# TRANSLATION COMMANDS (/tr, /hindi, /english, /en)
+@bot.message_handler(commands=['tr', 'translate', 'hindi', 'english', 'en'])
+def handle_translation_cmd(message):
+    parts = (message.text or "").split(maxsplit=2)
+    cmd = parts[0].lstrip("/").split("@")[0].lower()
+
+    target_lang = "hi"
+    direct_text = ""
+
+    if cmd == "hindi":
+        target_lang = "hi"
+        direct_text = " ".join(parts[1:]) if len(parts) > 1 else ""
+    elif cmd in ["english", "en"]:
+        target_lang = "en"
+        direct_text = " ".join(parts[1:]) if len(parts) > 1 else ""
+    else:
+        # /tr [lang] [optional text]
+        if len(parts) == 2:
+            if parts[1].lower() in LANG_ALIASES or len(parts[1]) == 2:
+                target_lang = parts[1]
+            else:
+                direct_text = parts[1]
+        elif len(parts) >= 3:
+            if parts[1].lower() in LANG_ALIASES or len(parts[1]) == 2:
+                target_lang = parts[1]
+                direct_text = parts[2]
+            else:
+                direct_text = " ".join(parts[1:])
+
+    source_text = ""
+    if message.reply_to_message:
+        source_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+    if not source_text:
+        source_text = direct_text
+
+    if not source_text.strip():
+        msg = bot.reply_to(
+            message,
+            "ℹ️ Kisi message par reply karke `/tr`, `/hindi`, `/english` ya `/tr punjabi` likho!",
+            parse_mode="Markdown"
+        )
+        auto_delete(message.chat.id, msg.message_id, 6)
+        return
+
+    try:
+        translated, src_code, dst_code = translate_text(source_text, target_lang)
+        bot.reply_to(
+            message,
+            f"🌐 **Translated ({src_code.upper()} → {dst_code.upper()}):**\n{translated}",
+            parse_mode="Markdown"
+        )
+    except Exception:
+        err = bot.reply_to(message, "⚠️ Translation failed, thodi der baad try karein.")
+        auto_delete(message.chat.id, err.message_id, 5)
 
 @bot.message_handler(chat_types=['private'], content_types=['video', 'photo', 'document', 'text', 'animation', 'audio'])
 def dm_forward_detector(message):
@@ -124,6 +270,14 @@ def handle_link_verification(call):
     except Exception:
         pass
 
+@bot.message_handler(commands=['resetdb'])
+def reset_db_cmd(message):
+    if not is_admin(message.chat.id, message.from_user.id):
+        return
+    seen_media.clear()
+    save_seen()
+    bot.reply_to(message, "🧹 Duplicate memory poori tarah saaf kar di gayi hai! Ab `1` se fresh transfer chala sakte ho.", parse_mode="Markdown")
+
 @bot.message_handler(commands=['unban', 'resetwarn'])
 def reset_user(message):
     if not is_admin(message.chat.id, message.from_user.id):
@@ -146,6 +300,7 @@ def stop_transfer_cmd(message):
         return
     if transfer_active:
         transfer_active = False
+        save_seen()
         bot.reply_to(message, "🛑 Bulk transfer roka ja raha hai...")
     else:
         bot.reply_to(message, "ℹ️ Abhi koi transfer nahi chal raha hai.")
@@ -159,7 +314,7 @@ def transfer_status_cmd(message):
         f"📊 **Bhalu Transfer Status**\n"
         f"• Active: {'✅ Haan' if transfer_active else '❌ Nahi'}\n"
         f"• Progress: `{transfer_stats['current']} / {transfer_stats['end']}`\n"
-        f"• Sent: `{transfer_stats['sent']}` | Skipped (Dup): `{transfer_stats['skipped']}`\n"
+        f"• Sent: `{transfer_stats['sent']}` | Duplicates Blocked: `{transfer_stats['skipped']}`\n"
         f"• Detected Topics: `{', '.join(topics_ready) if topics_ready else 'None'}`"
     )
     bot.reply_to(message, status_text, parse_mode="Markdown")
@@ -208,7 +363,7 @@ def start_transfer_cmd(message):
         f"🚀 **Bulk Transfer Shuru!**\n"
         f"• Source: `{source_channel}`\n"
         f"• Range: `{start_id}` se `{end_id}`\n"
-        f"• Rokne ke liye `/stoptransfer` aur check karne ke liye `/status` likhein.",
+        f"• 3-Layer Duplicate Filter & Anti-Sleep: **ON**",
         parse_mode="Markdown"
     )
 
@@ -230,27 +385,21 @@ def start_transfer_cmd(message):
                     pass
 
                 if temp_msg.content_type == 'video':
-                    uid = temp_msg.video.file_unique_id
-                    fid = temp_msg.video.file_id
-                    duration = temp_msg.video.duration or 0
-
-                    if uid in seen_media:
+                    if is_duplicate_and_mark(temp_msg):
                         transfer_stats["skipped"] += 1
                     else:
-                        seen_media.add(uid)
+                        fid = temp_msg.video.file_id
+                        duration = temp_msg.video.duration or 0
                         target_tid = long_tid if duration > 1200 else vids_tid
                         bot.send_video(chat_id, fid, message_thread_id=target_tid, disable_notification=True)
                         transfer_stats["sent"] += 1
                         time.sleep(3.5)
 
                 elif temp_msg.content_type == 'photo':
-                    uid = temp_msg.photo[-1].file_unique_id
-                    fid = temp_msg.photo[-1].file_id
-
-                    if uid in seen_media:
+                    if is_duplicate_and_mark(temp_msg):
                         transfer_stats["skipped"] += 1
                     else:
-                        seen_media.add(uid)
+                        fid = temp_msg.photo[-1].file_id
                         bot.send_photo(chat_id, fid, message_thread_id=pics_tid, disable_notification=True)
                         transfer_stats["sent"] += 1
                         time.sleep(3.0)
@@ -267,12 +416,14 @@ def start_transfer_cmd(message):
             except Exception:
                 time.sleep(0.5)
 
+        save_seen()
         was_stopped = not transfer_active
         transfer_active = False
         summary = (
             f"{'🛑 **Transfer Roka Gaya**' if was_stopped else '✅ **Bulk Transfer Poora Hua!**'}\n"
-            f"• Total Sent: `{transfer_stats['sent']}`\n"
-            f"• Duplicates Skipped: `{transfer_stats['skipped']}`"
+            f"• Unique Sent: `{transfer_stats['sent']}`\n"
+            f"• Duplicates Blocked: `{transfer_stats['skipped']}`\n"
+            f"• Last ID Reached: `{transfer_stats['current']}`"
         )
         try:
             bot.send_message(chat_id, summary, parse_mode="Markdown")
@@ -297,7 +448,6 @@ def manage_group(message):
     user_id = user.id
     sender_name = user.first_name or "Member"
 
-    # Register topic names dynamically
     if message.content_type == 'forum_topic_created':
         register_topic(thread_id, message.forum_topic_created.name)
         return
@@ -310,23 +460,19 @@ def manage_group(message):
     admin = is_admin(chat_id, user_id)
     current_topic = topic_map.get(thread_id, "") if thread_id else ""
 
-    # 1. PHOTO AUTO-SORTING & CAPTION/LINK STRIPPING (Anywhere in group, including General)
+    # 1. PHOTO AUTO-SORTING, DUPLICATE BLOCKING & CAPTION/LINK STRIPPING
     if message.content_type == 'photo':
-        unique_id = message.photo[-1].file_unique_id
-        file_id = message.photo[-1].file_id
-        target_tid = topic_id_by_name.get("pics", thread_id)
-
-        if unique_id in seen_media:
+        if is_duplicate_and_mark(message):
             try:
                 bot.delete_message(chat_id, message.message_id)
             except Exception:
                 pass
             return
 
-        seen_media.add(unique_id)
-
-        # If posted in wrong topic/General OR has caption/link OR is forwarded -> repost clean in Pics
+        file_id = message.photo[-1].file_id
+        target_tid = topic_id_by_name.get("pics", thread_id)
         is_forwarded = bool(getattr(message, 'forward_date', None) or getattr(message, 'forward_origin', None))
+
         if (target_tid and thread_id != target_tid) or message.caption or is_forwarded:
             try:
                 bot.delete_message(chat_id, message.message_id)
@@ -335,28 +481,20 @@ def manage_group(message):
                 pass
         return
 
-    # 2. VIDEO AUTO-SORTING BY DURATION & CAPTION/LINK STRIPPING (Anywhere in group, including General)
+    # 2. VIDEO AUTO-SORTING, DUPLICATE BLOCKING & CAPTION/LINK STRIPPING
     if message.content_type == 'video':
-        unique_id = message.video.file_unique_id
-        file_id = message.video.file_id
-        duration = message.video.duration or 0
-
-        if duration > 1200:
-            target_tid = topic_id_by_name.get("long videos", thread_id)
-        else:
-            target_tid = topic_id_by_name.get("videos", thread_id)
-
-        if unique_id in seen_media:
+        if is_duplicate_and_mark(message):
             try:
                 bot.delete_message(chat_id, message.message_id)
             except Exception:
                 pass
             return
 
-        seen_media.add(unique_id)
-
-        # If posted in wrong topic/General OR has caption/link OR is forwarded -> repost clean in right topic
+        file_id = message.video.file_id
+        duration = message.video.duration or 0
+        target_tid = topic_id_by_name.get("long videos", thread_id) if duration > 1200 else topic_id_by_name.get("videos", thread_id)
         is_forwarded = bool(getattr(message, 'forward_date', None) or getattr(message, 'forward_origin', None))
+
         if (target_tid and thread_id != target_tid) or message.caption or is_forwarded:
             try:
                 bot.delete_message(chat_id, message.message_id)
@@ -365,7 +503,7 @@ def manage_group(message):
                 pass
         return
 
-    # 3. MEDIA-ONLY TOPICS GUARD (Delete non-photo/non-video messages like text/stickers in media topics)
+    # 3. MEDIA-ONLY TOPICS GUARD
     if current_topic in ["pics", "videos", "long videos"]:
         try:
             bot.delete_message(chat_id, message.message_id)
@@ -373,7 +511,7 @@ def manage_group(message):
             pass
         return
 
-    # 4. LINK APPROVAL SYSTEM FOR NON-ADMIN TEXT MESSAGES (Telegram links + External links)
+    # 4. LINK APPROVAL FOR NON-ADMIN TEXT MESSAGES
     if not admin and message.content_type == 'text' and has_any_link(message):
         raw_text = message.text or ""
         try:
@@ -403,7 +541,7 @@ def manage_group(message):
             )
         return
 
-    # 5. ANTI-SPAM (Repeated text messages by non-admins)
+    # 5. ANTI-SPAM
     if not admin and message.content_type == 'text':
         clean_text = message.text.strip().lower()
         last_text = user_last_text.get(user_id)
