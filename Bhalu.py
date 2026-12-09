@@ -43,8 +43,9 @@ bot = telebot.TeleBot(BOT_TOKEN)
 bot.remove_webhook()
 time.sleep(2)
 
-topic_map = {}         # thread_id -> topic_name
-topic_id_by_name = {}  # topic_name -> thread_id
+# Permanently hardcoded Links topic ID (232) so restarts never forget it
+topic_map = {232: "links 🔗"}
+topic_id_by_name = {"links": 232, "links 🔗": 232}
 user_last_text = {}
 user_spam_count = {}
 
@@ -221,7 +222,6 @@ def register_topic(thread_id, name):
         clean_name = name.strip().lower()
         topic_map[thread_id] = clean_name
         topic_id_by_name[clean_name] = thread_id
-        # Agar naam mein 'links' hai (jaise 'Links 🔗'), toh 'links' key pe bhi save karo
         if "links" in clean_name:
             topic_id_by_name["links"] = thread_id
 
@@ -572,7 +572,7 @@ def manage_group(message):
                     pass
                 return
 
-            links_tid = topic_id_by_name.get("links")
+            links_tid = topic_id_by_name.get("links", 232)
             is_forwarded = bool(getattr(message, 'forward_date', None) or getattr(message, 'forward_origin', None))
             raw_text = message.text or ""
 
@@ -591,7 +591,7 @@ def manage_group(message):
             return
 
     # 5. LINKS-ONLY TOPIC GUARD (Delete non-link messages inside 'Links' topic)
-    if "links" in current_topic:
+    if "links" in current_topic or thread_id == 232:
         try:
             bot.delete_message(chat_id, message.message_id)
         except Exception:
