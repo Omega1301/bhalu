@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import threading
@@ -6,11 +7,11 @@ import urllib.request
 import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-BOT_TOKEN = "9046829605:AAHLzlSQjYiVQBM553q6rPr_BCR2G35nqsk"
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9046829605:AAHLzlSQjYiVQBM553q6rPr_BCR2G35nqsk")
 RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://bhalu.onrender.com")
 SEEN_FILE = "seen_media.json"
+SEEN_LINKS_FILE = "seen_links.json"
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -46,8 +47,6 @@ topic_map = {}         # thread_id -> topic_name
 topic_id_by_name = {}  # topic_name -> thread_id
 user_last_text = {}
 user_spam_count = {}
-pending_links = {}
-link_counter = 0
 
 transfer_active = False
 transfer_stats = {"sent": 0, "skipped": 0, "current": 0, "end": 0}
@@ -85,23 +84,30 @@ def translate_text(text, target_lang="hi"):
         detected_src = data[2] if len(data) > 2 else "auto"
         return translated, detected_src, code
 
-def load_seen():
-    if os.path.exists(SEEN_FILE):
+def load_json_set(filepath):
+    if os.path.exists(filepath):
         try:
-            with open(SEEN_FILE, "r") as f:
+            with open(filepath, "r") as f:
                 return set(json.load(f))
         except Exception:
             pass
     return set()
 
-def save_seen():
+def save_json_set(filepath, data_set):
     try:
-        with open(SEEN_FILE, "w") as f:
-            json.dump(list(seen_media), f)
+        with open(filepath, "w") as f:
+            json.dump(list(data_set), f)
     except Exception:
         pass
 
-seen_media = load_seen()
+seen_media = load_json_set(SEEN_FILE)
+seen_links = load_json_set(SEEN_LINKS_FILE)
+
+def save_seen():
+    save_json_set(SEEN_FILE, seen_media)
+
+def save_links():
+    save_json_set(SEEN_LINKS_FILE, seen_links)
 
 def get_media_keys(msg):
     """3-Layer Fingerprint: catches exact files, re-uploads, and slightly re-compressed copies."""
@@ -130,24 +136,76 @@ def is_duplicate_and_mark(msg):
         save_seen()
     return False
 
+# --- LINK EXTRACTION, REFERRAL STRIPPING & DUPLICATE CHECK ---
+URL_REGEX = re.compile(
+    r'(?:https?://|www\.|(?:t\.me|telegram\.me|telegram\.dog)/)[^\s<>"\'\)\]]+',
+    re.IGNORECASE
+)
+
+def extract_urls(message):
+    text = message.text or message.caption or ""
+    entities = message.entities or message.caption_entities or []
+    found = []
+
+    for ent in entities:
+        if ent.type == 'url':
+            found.append(text[ent.offset:ent.offset + ent.length])
+        elif ent.type == 'text_link' and getattr(ent, 'url', None):
+            found.append(ent.url)
+
+    for match in URL_REGEX.findall(text):
+        if match not in found:
+            found.append(match)
+
+    return found
+
+def normalize_url(raw_url):
+    """Normalizes URLs and strips ?start= / referral query params from Telegram bots & links."""
+    u = raw_url.strip().rstrip('.,;:!?)')
+    if not u.lower().startswith(('http://', 'https://')):
+        u = 'https://' + u
+
+    parsed = urllib.parse.urlparse(u)
+    netloc = parsed.netloc.lower()
+    if netloc.startswith('www.'):
+        netloc = netloc[4:]
+    if netloc in ('telegram.me', 'telegram.dog'):
+        netloc = 't.me'
+
+    path = parsed.path.rstrip('/')
+
+    if netloc == 't.me':
+        return f"t.me{path.lower()}"
+
+    if parsed.query:
+        q_params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        ignore_keys = {'ref', 'refer', 'referral', 'start', 'utm_source', 'utm_medium', 'utm_campaign', 'fbclid', 'igshid'}
+        filtered = [(k.lower(), v) for k, v in q_params if k.lower() not in ignore_keys]
+        filtered.sort()
+        query_str = urllib.parse.urlencode(filtered)
+        return f"{netloc}{path}?{query_str}" if query_str else f"{netloc}{path}"
+
+    return f"{netloc}{path}"
+
+def is_duplicate_link_and_mark(urls):
+    norm_keys = [normalize_url(u) for u in urls if u.strip()]
+    if not norm_keys:
+        return False
+
+    if any(k in seen_links for k in norm_keys):
+        return True
+
+    for k in norm_keys:
+        seen_links.add(k)
+    save_links()
+    return False
+
 def is_admin(chat_id, user_id):
     try:
         member = bot.get_chat_member(chat_id, user_id)
         return member.status in ['creator', 'administrator']
     except Exception:
         return False
-
-def has_any_link(message):
-    text = message.text or ""
-    entities = message.entities or []
-    lower_text = text.lower()
-
-    if any(k in lower_text for k in ['t.me/', 'telegram.me/', 'telegram.dog/', 'http://', 'https://', 'www.', '@']):
-        return True
-    for ent in entities:
-        if ent.type in ['url', 'text_link', 'mention']:
-            return True
-    return False
 
 def auto_delete(chat_id, message_id, delay=6):
     def task():
@@ -163,6 +221,24 @@ def register_topic(thread_id, name):
         clean_name = name.strip().lower()
         topic_map[thread_id] = clean_name
         topic_id_by_name[clean_name] = thread_id
+        # Agar naam mein 'links' hai (jaise 'Links 🔗'), toh 'links' key pe bhi save karo
+        if "links" in clean_name:
+            topic_id_by_name["links"] = thread_id
+
+# --- /id OR /ID COMMAND TO CHECK TOPIC ID ---
+@bot.message_handler(func=lambda m: m.text and m.text.strip().lower().split()[0].split("@")[0] in ['/id', '/topicid'])
+def get_topic_id_cmd(message):
+    if message.reply_to_message and message.reply_to_message.forum_topic_created:
+        register_topic(message.message_thread_id, message.reply_to_message.forum_topic_created.name)
+    tid = message.message_thread_id
+    tname = topic_map.get(tid, "Unknown")
+    reply = bot.reply_to(
+        message,
+        f"🆔 **Topic Info:**\n• Chat ID: `{message.chat.id}`\n• Topic ID: `{tid}`\n• Registered Name: `{tname}`",
+        parse_mode="Markdown"
+    )
+    auto_delete(message.chat.id, message.message_id, 10)
+    auto_delete(message.chat.id, reply.message_id, 10)
 
 # TRANSLATION COMMANDS (/tr, /hindi, /english, /en)
 @bot.message_handler(commands=['tr', 'translate', 'hindi', 'english', 'en'])
@@ -180,7 +256,6 @@ def handle_translation_cmd(message):
         target_lang = "en"
         direct_text = " ".join(parts[1:]) if len(parts) > 1 else ""
     else:
-        # /tr [lang] [optional text]
         if len(parts) == 2:
             if parts[1].lower() in LANG_ALIASES or len(parts[1]) == 2:
                 target_lang = parts[1]
@@ -237,46 +312,21 @@ def dm_forward_detector(message):
     else:
         bot.reply_to(message, "ℹ️ Apne channel ki sabse aakhiri post mujhe yahan forward karo, main uska ID nikal dunga!")
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith(("approve_", "reject_")))
-def handle_link_verification(call):
-    chat_id = call.message.chat.id
-    if not is_admin(chat_id, call.from_user.id):
-        bot.answer_callback_query(call.id, "❌ Sirf Admin approve kar sakta hai!", show_alert=True)
-        return
-
-    action, req_id = call.data.split("_", 1)
-    data = pending_links.pop(req_id, None)
-
-    if not data:
-        bot.answer_callback_query(call.id, "⚠️ Yeh request expire ho chuki hai.")
-        try:
-            bot.delete_message(chat_id, call.message.message_id)
-        except Exception:
-            pass
-        return
-
-    if action == "approve":
-        bot.send_message(
-            chat_id,
-            f"✅ Approved Message (by {data['sender_name']}):\n{data['text']}",
-            message_thread_id=data['thread_id']
-        )
-        bot.answer_callback_query(call.id, "✅ Link Approve ho gaya!")
-    else:
-        bot.answer_callback_query(call.id, "🗑️ Link Reject kar diya gaya!")
-
-    try:
-        bot.delete_message(chat_id, call.message.message_id)
-    except Exception:
-        pass
-
 @bot.message_handler(commands=['resetdb'])
 def reset_db_cmd(message):
     if not is_admin(message.chat.id, message.from_user.id):
         return
     seen_media.clear()
     save_seen()
-    bot.reply_to(message, "🧹 Duplicate memory poori tarah saaf kar di gayi hai! Ab `1` se fresh transfer chala sakte ho.", parse_mode="Markdown")
+    bot.reply_to(message, "🧹 Media duplicate memory poori tarah saaf kar di gayi hai!", parse_mode="Markdown")
+
+@bot.message_handler(commands=['resetlinks'])
+def reset_links_cmd(message):
+    if not is_admin(message.chat.id, message.from_user.id):
+        return
+    seen_links.clear()
+    save_links()
+    bot.reply_to(message, "🧹 Links duplicate memory poori tarah saaf kar di gayi hai!", parse_mode="Markdown")
 
 @bot.message_handler(commands=['unban', 'resetwarn'])
 def reset_user(message):
@@ -309,12 +359,13 @@ def stop_transfer_cmd(message):
 def transfer_status_cmd(message):
     if not is_admin(message.chat.id, message.from_user.id):
         return
-    topics_ready = [t for t in ["pics", "videos", "long videos"] if t in topic_id_by_name]
+    topics_ready = [t for t in ["pics", "videos", "long videos", "links"] if t in topic_id_by_name]
     status_text = (
-        f"📊 **Bhalu Transfer Status**\n"
-        f"• Active: {'✅ Haan' if transfer_active else '❌ Nahi'}\n"
+        f"📊 **Bhalu Status**\n"
+        f"• Transfer Active: {'✅ Haan' if transfer_active else '❌ Nahi'}\n"
         f"• Progress: `{transfer_stats['current']} / {transfer_stats['end']}`\n"
-        f"• Sent: `{transfer_stats['sent']}` | Duplicates Blocked: `{transfer_stats['skipped']}`\n"
+        f"• Sent: `{transfer_stats['sent']}` | Media Dupes: `{transfer_stats['skipped']}`\n"
+        f"• Saved Unique Links: `{len(seen_links)}`\n"
         f"• Detected Topics: `{', '.join(topics_ready) if topics_ready else 'None'}`"
     )
     bot.reply_to(message, status_text, parse_mode="Markdown")
@@ -438,7 +489,6 @@ def start_transfer_cmd(message):
     'forum_topic_created', 'forum_topic_edited'
 ])
 def manage_group(message):
-    global link_counter
     if message.from_user and message.from_user.is_bot:
         return
 
@@ -511,37 +561,44 @@ def manage_group(message):
             pass
         return
 
-    # 4. LINK APPROVAL FOR NON-ADMIN TEXT MESSAGES
-    if not admin and message.content_type == 'text' and has_any_link(message):
-        raw_text = message.text or ""
+    # 4. LINK AUTO-MOVER TO 'LINKS' TOPIC & GLOBAL DUPLICATE/REFERRAL BLOCKER
+    if message.content_type == 'text':
+        urls = extract_urls(message)
+        if urls:
+            if is_duplicate_link_and_mark(urls):
+                try:
+                    bot.delete_message(chat_id, message.message_id)
+                except Exception:
+                    pass
+                return
+
+            links_tid = topic_id_by_name.get("links")
+            is_forwarded = bool(getattr(message, 'forward_date', None) or getattr(message, 'forward_origin', None))
+            raw_text = message.text or ""
+
+            if links_tid:
+                if thread_id != links_tid or is_forwarded:
+                    try:
+                        bot.delete_message(chat_id, message.message_id)
+                        bot.send_message(
+                            chat_id,
+                            raw_text,
+                            message_thread_id=links_tid,
+                            disable_web_page_preview=False
+                        )
+                    except Exception:
+                        pass
+            return
+
+    # 5. LINKS-ONLY TOPIC GUARD (Delete non-link messages inside 'Links' topic)
+    if "links" in current_topic:
         try:
             bot.delete_message(chat_id, message.message_id)
         except Exception:
             pass
-
-        if raw_text.strip():
-            link_counter += 1
-            req_id = str(link_counter)
-            pending_links[req_id] = {
-                'text': raw_text,
-                'sender_name': sender_name,
-                'thread_id': thread_id
-            }
-            markup = InlineKeyboardMarkup()
-            markup.row(
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{req_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{req_id}")
-            )
-            bot.send_message(
-                chat_id,
-                f"🔗 **{sender_name}** ne ek link bheja hai.\nAdmin approve karein:\n`{raw_text}`",
-                parse_mode="Markdown",
-                reply_markup=markup,
-                message_thread_id=thread_id
-            )
         return
 
-    # 5. ANTI-SPAM
+    # 6. ANTI-SPAM
     if not admin and message.content_type == 'text':
         clean_text = message.text.strip().lower()
         last_text = user_last_text.get(user_id)
