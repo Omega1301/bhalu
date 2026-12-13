@@ -143,10 +143,10 @@ EXTERNAL_TG_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Runtime anti-spam trackers
-user_timestamps = {}   # (chat_id, user_id) -> [timestamps]
-user_last_texts = {}   # (chat_id, user_id) -> (last_text, repeat_count)
-active_transfers = set()
+# Runtime trackers
+user_timestamps = {}    # (chat_id, user_id) -> [timestamps]
+user_last_texts = {}    # (chat_id, user_id) -> (last_text, repeat_count)
+active_transfers = {}   # chat_id -> {"running": bool, "current": int, "start": int, "end": int, "transferred": int, "skipped": int}
 
 
 def get_owner_id() -> int:
@@ -399,6 +399,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<code>/lockname Naya Naam</code> - Group ya topic ka locked naam update karne ke liye\n"
             "<code>/setstart</code> & <code>/setend</code> - Source group me reply karke range set karein\n"
             "<code>/transfer</code> - Destination group me media transfer shuru karein\n"
+            "<code>/tstatus</code> - Live transfer progress check karein\n"
+            "<code>/stoptransfer</code> - Chal raha transfer rokein\n"
             "<code>/id</code> - Chat aur Topic ID dekhne ke liye",
             parse_mode="HTML",
         )
@@ -692,7 +694,7 @@ async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.warning(f"Failed to revert topic name: {e}")
 
 
-# ==================== MEDIA TRANSFER (/setstart, /setend, /transfer) ====================
+# ==================== MEDIA TRANSFER (/setstart, /setend, /transfer, /tstatus, /stoptransfer) ====================
 async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
@@ -796,8 +798,8 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Sirf Admins transfer chala sakte hain.")
         return
 
-    if chat.id in active_transfers:
-        await msg.reply_text("⏳ Is group me pehle se ek transfer chal raha hai.")
+    if active_transfers.get(chat.id, {}).get("running"):
+        await msg.reply_text("⏳ Is group me pehle se ek transfer chal raha hai. <code>/tstatus</code> se check karein.", parse_mode="HTML")
         return
 
     conn = get_db()
@@ -827,17 +829,34 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     start_id = min(state["start_msg_id"], state["end_msg_id"])
     end_id = max(state["start_msg_id"], state["end_msg_id"])
 
-    active_transfers.add(chat.id)
+    active_transfers[chat.id] = {
+        "running": True,
+        "current": start_id,
+        "start": start_id,
+        "end": end_id,
+        "transferred": 0,
+        "skipped": 0,
+    }
+
     status_msg = await msg.reply_text(
-        f"🚀 <b>Transfer Started!</b>\nRange: <code>{start_id}</code> se <code>{end_id}</code> tak...",
+        f"🚀 <b>Transfer Started!</b>\n"
+        f"Range: <code>{start_id}</code> se <code>{end_id}</code> tak...\n"
+        f"Live progress ke liye <code>/tstatus</code> bhejein.",
         parse_mode="HTML",
     )
 
     transferred = 0
     skipped = 0
+    stopped_early = False
 
     try:
         for mid in range(start_id, end_id + 1):
+            if not active_transfers.get(chat.id, {}).get("running", False):
+                stopped_early = True
+                break
+
+            active_transfers[chat.id]["current"] = mid
+
             try:
                 temp = await context.bot.forward_message(
                     chat_id=chat.id,
@@ -863,6 +882,7 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         sender_is_admin=True,
                     )
                     transferred += 1
+                    active_transfers[chat.id]["transferred"] = transferred
 
                 elif temp.video:
                     video = temp.video
@@ -878,8 +898,10 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         sender_is_admin=True,
                     )
                     transferred += 1
+                    active_transfers[chat.id]["transferred"] = transferred
                 else:
                     skipped += 1
+                    active_transfers[chat.id]["skipped"] = skipped
 
                 await asyncio.sleep(0.6)
 
@@ -887,17 +909,70 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.sleep(e.retry_after + 1)
             except BadRequest:
                 skipped += 1
+                active_transfers[chat.id]["skipped"] = skipped
             except TelegramError:
                 skipped += 1
+                active_transfers[chat.id]["skipped"] = skipped
 
+        header = "🛑 <b>Transfer Stopped!</b>" if stopped_early else "✅ <b>Transfer Complete!</b>"
         await status_msg.edit_text(
-            f"✅ <b>Transfer Complete!</b>\n"
+            f"{header}\n"
             f"📥 Sorted Media: <b>{transferred}</b>\n"
             f"⏭ Skipped (text/deleted/duplicates): <b>{skipped}</b>",
             parse_mode="HTML",
         )
     finally:
-        active_transfers.discard(chat.id)
+        active_transfers.pop(chat.id, None)
+
+
+async def cmd_tstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM transfer_state WHERE user_id = ?", (user.id,))
+    state = cur.fetchone()
+    conn.close()
+
+    saved_info = "Koi range set nahi hai."
+    if state and state["source_chat_id"]:
+        saved_info = (
+            f"📌 <b>Source Chat:</b> <code>{state['source_chat_id']}</code>\n"
+            f"🔢 <b>Saved Range:</b> <code>{state['start_msg_id']}</code> ➡️ <code>{state['end_msg_id']}</code>"
+        )
+
+    prog = active_transfers.get(chat.id)
+    if prog and prog.get("running"):
+        total = max(1, prog["end"] - prog["start"] + 1)
+        done = max(0, prog["current"] - prog["start"] + 1)
+        pct = round((done / total) * 100, 1)
+        live_info = (
+            f"🟢 <b>Status:</b> Running ({pct}%)\n"
+            f"📍 <b>Current ID:</b> <code>{prog['current']}</code> / <code>{prog['end']}</code>\n"
+            f"📥 <b>Sorted:</b> {prog['transferred']} | ⏭ <b>Skipped:</b> {prog['skipped']}"
+        )
+    else:
+        live_info = "⚪ <b>Status:</b> Koi active transfer nahi chal raha."
+
+    await msg.reply_text(
+        f"📊 <b>Transfer Status</b>\n\n{live_info}\n\n{saved_info}",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    if not await is_user_admin(context, chat.id, update.effective_user.id):
+        return
+    if active_transfers.get(chat.id, {}).get("running"):
+        active_transfers[chat.id]["running"] = False
+        await update.effective_message.reply_text("🛑 Transfer roka ja raha hai...")
+    else:
+        await update.effective_message.reply_text("Abhi koi active transfer nahi chal raha.")
 
 
 # ==================== CORE ROUTING & ADMIN PRIORITY DEDUP ====================
@@ -1218,6 +1293,8 @@ def main():
     app.add_handler(CommandHandler("setstart", cmd_setstart))
     app.add_handler(CommandHandler("setend", cmd_setend))
     app.add_handler(CommandHandler("transfer", cmd_transfer))
+    app.add_handler(CommandHandler("tstatus", cmd_tstatus))
+    app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
 
     app.add_handler(CallbackQueryHandler(on_setup_callback, pattern="^setup_"))
 
