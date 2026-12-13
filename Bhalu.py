@@ -1,1074 +1,1243 @@
 import os
 import re
-import json
 import time
-import html
-import shutil
+import sqlite3
 import logging
-import threading
-import urllib.request
-from pathlib import Path
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import asyncio
+from threading import Thread
+from datetime import datetime, timedelta, timezone
+from flask import Flask
 
-import telebot
-from telebot.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ChatPermissions,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ChatMemberHandler,
+    ContextTypes,
+    filters,
+)
+from telegram.error import TelegramError, RetryAfter, BadRequest
 
-# ================= CONFIG =================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable is missing")
+# ==================== CONFIGURATION ====================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+OWNER_SECRET = os.getenv("OWNER_SECRET", "bhalu123")  # DM me /setowner bhalu123 bhej kar owner ban sakte ho
+DB_PATH = os.getenv("DB_PATH", "bhalu_bot.db")
 
-RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://bhalu.onrender.com")
-DB_FILE = Path(os.environ.get("DB_FILE", "groups_data.json"))
-BACKUP_FILE = Path(str(DB_FILE) + ".bak")
-ENV_OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
-PRIMARY_GROUP_ID = -1006060758703  # Original Crazy group
-DEFAULT_NEW_GROUP_DAYS = 365
-MAX_GROUPS = 100
-FLOOD_WINDOW_SECONDS = 8
-FLOOD_MESSAGE_LIMIT = 7
-FLOOD_MUTE_SECONDS = 60
-ALBUM_WAIT_SECONDS = 1.8
+LONG_VIDEO_SECONDS = 20 * 60  # 20 minutes
+FLOOD_LIMIT = 5               # max messages
+FLOOD_WINDOW = 8              # in seconds
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("bhalu")
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("BhaluBot")
 
-# ================= WEB HEALTH =================
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bhalu Multi-Group Bot is alive!")
+# ==================== KEEP-ALIVE SERVER (FOR RENDER) ====================
+web_app = Flask(__name__)
 
-    def log_message(self, *_):
-        pass
+
+@web_app.route("/")
+def home():
+    return "Bhalu Bot is alive and running!"
 
 
 def run_web():
-    port = int(os.environ.get("PORT", "10000"))
-    ThreadingHTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+    port = int(os.environ.get("PORT", 10000))
+    web_app.run(host="0.0.0.0", port=port)
 
 
-def keep_alive():
-    while True:
-        time.sleep(300)
-        try:
-            with urllib.request.urlopen(RENDER_URL, timeout=10):
-                pass
-        except Exception as exc:
-            log.warning("Health ping failed: %s", exc)
+# ==================== DATABASE SETUP ====================
+def get_db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-threading.Thread(target=run_web, daemon=True).start()
-threading.Thread(target=keep_alive, daemon=True).start()
+def init_db():
+    conn = get_db()
+    cur = conn.cursor()
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
-try:
-    bot.remove_webhook()
-except Exception as exc:
-    log.warning("Could not remove webhook: %s", exc)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS bot_config (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
 
-# ================= DATABASE =================
-db_lock = threading.RLock()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS groups (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT,
+            locked_title TEXT,
+            setup_mode TEXT DEFAULT 'pending',
+            added_by TEXT,
+            joined_at TEXT,
+            pics_topic INTEGER,
+            videos_topic INTEGER,
+            long_videos_topic INTEGER,
+            links_topic INTEGER,
+            captions_topic INTEGER,
+            pics_name TEXT DEFAULT 'Pics',
+            videos_name TEXT DEFAULT 'Videos',
+            long_videos_name TEXT DEFAULT 'Long Videos',
+            links_name TEXT DEFAULT 'Links',
+            captions_name TEXT DEFAULT 'Captions',
+            stats_pics INTEGER DEFAULT 0,
+            stats_videos INTEGER DEFAULT 0,
+            stats_long INTEGER DEFAULT 0,
+            stats_links INTEGER DEFAULT 0,
+            stats_captions INTEGER DEFAULT 0
+        )
+    """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS media_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER,
+            item_type TEXT,
+            unique_key TEXT,
+            topic_id INTEGER,
+            posted_msg_id INTEGER,
+            is_admin INTEGER DEFAULT 0,
+            UNIQUE(chat_id, item_type, unique_key)
+        )
+    """)
 
-def blank_group(title="Group", expiry=0):
-    return {
-        "title": title,
-        "expires_at": expiry,
-        "topics": {"videos": None, "pics": None, "long_videos": None, "links": None, "docs": None},
-        "seen_media": [],
-        "seen_links": [],
-        "warnings": {},
-        "flood_mutes": {},
-        "auto_setup_done": False,
-        "forum_enabled": False,
-        "topic_sorting_enabled": False,
-        "setup_pending": False,
-    }
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS warnings (
+            chat_id INTEGER,
+            user_id INTEGER,
+            count INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        )
+    """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS transfer_state (
+            user_id INTEGER PRIMARY KEY,
+            source_chat_id INTEGER,
+            start_msg_id INTEGER,
+            end_msg_id INTEGER
+        )
+    """)
 
-def default_db():
-    primary = blank_group("Crazy (Primary)", 4102444800)
-    primary["topics"].update({"videos": 2, "pics": 48, "long_videos": 59, "links": 232})
-    primary["auto_setup_done"] = True
-    primary["forum_enabled"] = True
-    primary["topic_sorting_enabled"] = True
-    return {"owner_id": ENV_OWNER_ID, "groups": {str(PRIMARY_GROUP_ID): primary}}
-
-
-def normalize_db(data):
-    if not isinstance(data, dict):
-        data = default_db()
-    data.setdefault("owner_id", ENV_OWNER_ID)
-    if ENV_OWNER_ID:
-        data["owner_id"] = ENV_OWNER_ID
-    data.setdefault("groups", {})
-    primary = default_db()["groups"][str(PRIMARY_GROUP_ID)]
-    data["groups"].setdefault(str(PRIMARY_GROUP_ID), primary)
-    for grp in data["groups"].values():
-        grp.setdefault("title", "Group")
-        grp.setdefault("expires_at", 0)
-        grp.setdefault("topics", {})
-        for key in ("videos", "pics", "long_videos", "links", "docs"):
-            grp["topics"].setdefault(key, None)
-        grp.setdefault("seen_media", [])
-        grp.setdefault("seen_links", [])
-        grp.setdefault("warnings", {})
-        grp.setdefault("flood_mutes", {})
-        grp.setdefault("auto_setup_done", False)
-        grp.setdefault("forum_enabled", any(grp["topics"].values()))
-        grp.setdefault("topic_sorting_enabled", any(grp["topics"].values()))
-        grp.setdefault("setup_pending", False)
-    return data
-
-
-def load_db():
-    for candidate in (DB_FILE, BACKUP_FILE):
-        if candidate.exists():
-            try:
-                with candidate.open("r", encoding="utf-8") as f:
-                    return normalize_db(json.load(f))
-            except Exception:
-                log.exception("Database read failed: %s", candidate)
-    return normalize_db(default_db())
+    conn.commit()
+    conn.close()
 
 
-db = load_db()
+# ==================== HELPER FUNCTIONS ====================
+URL_REGEX = re.compile(
+    r"(https?://[^\s]+|www\.[^\s]+|t\.me/[^\s]+|telegram\.me/[^\s]+)",
+    re.IGNORECASE,
+)
+EXTERNAL_TG_REGEX = re.compile(
+    r"(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog)/[^\s]+|@[a-zA-Z0-9_]{3,}bot\b",
+    re.IGNORECASE,
+)
+
+# Runtime anti-spam trackers
+user_timestamps = {}   # (chat_id, user_id) -> [timestamps]
+user_last_texts = {}   # (chat_id, user_id) -> (last_text, repeat_count)
+active_transfers = set()
 
 
-def save_db():
-    with db_lock:
-        tmp = Path(str(DB_FILE) + ".tmp")
-        try:
-            DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-            with tmp.open("w", encoding="utf-8") as f:
-                json.dump(db, f, ensure_ascii=False, separators=(",", ":"))
-                f.flush()
-                os.fsync(f.fileno())
-            if DB_FILE.exists():
-                try:
-                    shutil.copy2(DB_FILE, BACKUP_FILE)
-                except Exception:
-                    log.exception("Could not create database backup")
-            os.replace(tmp, DB_FILE)
-        except Exception:
-            log.exception("Database save failed")
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
+def get_owner_id() -> int:
+    env_id = int(os.getenv("OWNER_ID", "0"))
+    if env_id:
+        return env_id
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM bot_config WHERE key = 'owner_id'")
+    row = cur.fetchone()
+    conn.close()
+    return int(row["value"]) if row else 0
 
 
-def get_owner_id():
-    return ENV_OWNER_ID or int(db.get("owner_id", 0) or 0)
+def ensure_group(chat_id: int, title: str = "Unknown Group", added_by: str = "Unknown"):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT chat_id FROM groups WHERE chat_id = ?", (chat_id,))
+    row = cur.fetchone()
+    is_new = False
+    if not row:
+        is_new = True
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        cur.execute(
+            """
+            INSERT INTO groups (chat_id, title, locked_title, added_by, joined_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chat_id, title, title, added_by, now),
+        )
+    else:
+        cur.execute("UPDATE groups SET title = ? WHERE chat_id = ?", (title, chat_id))
+    conn.commit()
+    conn.close()
+    return is_new
 
 
-def is_owner(user_id):
-    return bool(user_id and get_owner_id() and int(user_id) == int(get_owner_id()))
+def get_group(chat_id: int):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
+    row = cur.fetchone()
+    conn.close()
+    return dict(row) if row else None
 
 
-def get_group(chat_id, title="Group"):
-    cid = str(chat_id)
-    with db_lock:
-        if cid not in db["groups"]:
-            db["groups"][cid] = blank_group(title)
-            save_db()
-        elif title and title != "Group":
-            db["groups"][cid]["title"] = title
-        return db["groups"][cid]
+def update_group_field(chat_id: int, field: str, value):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(f"UPDATE groups SET {field} = ? WHERE chat_id = ?", (value, chat_id))
+    conn.commit()
+    conn.close()
 
 
-def is_group_active(chat_id):
-    return time.time() < float(get_group(chat_id).get("expires_at", 0) or 0)
-
-# ================= RUNTIME STATE =================
-user_last_text = {}
-active_transfers = {}
-transfer_stats = {}
-transfer_sessions = {}
-flood_events = {}
-album_buffers = {}
-album_timers = {}
-album_lock = threading.RLock()
-
-# ================= HELPERS =================
-def safe_send(chat_id, text, **kwargs):
-    try:
-        return bot.send_message(chat_id, text, **kwargs)
-    except Exception:
-        log.exception("Could not send message to %s", chat_id)
-        return None
+def increment_stat(chat_id: int, stat_col: str):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        f"UPDATE groups SET {stat_col} = COALESCE({stat_col}, 0) + 1 WHERE chat_id = ?",
+        (chat_id,),
+    )
+    conn.commit()
+    conn.close()
 
 
-def auto_delete(chat_id, message_id, delay=10):
-    def task():
-        time.sleep(delay)
-        try:
-            bot.delete_message(chat_id, message_id)
-        except Exception:
-            pass
-    threading.Thread(target=task, daemon=True).start()
-
-
-def command_reply(message, text, delay=10):
-    reply = safe_send(message.chat.id, text, reply_to_message_id=message.message_id)
-    if message.chat.type != "private":
-        auto_delete(message.chat.id, message.message_id, delay)
-        if reply:
-            auto_delete(message.chat.id, reply.message_id, delay)
-    return reply
-
-
-def is_admin(chat_id, user_id):
-    if is_owner(user_id):
+async def is_user_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    owner_id = get_owner_id()
+    if owner_id and user_id == owner_id:
         return True
     try:
-        return bot.get_chat_member(chat_id, user_id).status in ("creator", "administrator")
-    except Exception:
+        member = await context.bot.get_chat_member(chat_id, user_id)
+        return member.status in ("administrator", "creator")
+    except TelegramError:
         return False
 
 
-def message_urls(message):
-    text = message.text or message.caption or ""
-    entities = message.entities or message.caption_entities or []
-    found = []
-    for ent in entities:
-        if ent.type == "url":
-            found.append(text[ent.offset:ent.offset + ent.length])
-        elif ent.type == "text_link" and getattr(ent, "url", None):
-            found.append(ent.url)
-    found.extend(re.findall(r"(?:https?://|www\.|t\.me/|telegram\.me/|telegram\.dog/)[^\s<>\"']+", text, re.I))
-    return list(dict.fromkeys(found))
-
-
-def normalize_url(raw):
-    from urllib.parse import urlparse, parse_qsl, urlencode
-    raw = raw.strip().rstrip(".,;:!?)\\]")
-    if not raw.lower().startswith(("http://", "https://")):
-        raw = "https://" + raw
-    p = urlparse(raw)
-    host = p.netloc.lower().removeprefix("www.")
-    if host in ("telegram.me", "telegram.dog"):
-        host = "t.me"
-    path = p.path.rstrip("/")
-    if host == "t.me":
-        return "t.me" + path.lower()
-    ignored = {"ref", "refer", "referral", "start", "utm_source", "utm_medium", "utm_campaign", "fbclid", "igshid"}
-    query = sorted((k.lower(), v) for k, v in parse_qsl(p.query) if k.lower() not in ignored)
-    return host + path + (("?" + urlencode(query)) if query else "")
-
-
-def mark_link_seen(chat_id, urls):
-    grp = get_group(chat_id)
-    keys = [normalize_url(u) for u in urls if u.strip()]
-    seen = set(grp.get("seen_links", []))
-    if any(k in seen for k in keys):
-        return True
-    grp["seen_links"].extend(k for k in keys if k not in seen)
-    save_db()
-    return False
-
-
-def media_keys(message):
-    keys = []
-    if message.content_type == "video" and message.video:
-        v = message.video
-        keys.append("uid:" + v.file_unique_id)
-        if v.duration and v.file_size:
-            keys.append(f"v_exact:{v.duration}:{v.file_size}:{v.width}x{v.height}")
-    elif message.content_type == "photo" and message.photo:
-        p = message.photo[-1]
-        keys.append("uid:" + p.file_unique_id)
-        if p.file_size:
-            keys.append(f"p_exact:{p.file_size}:{p.width}x{p.height}")
-    elif message.content_type == "document" and message.document:
-        keys.append("doc:" + message.document.file_unique_id)
-    return keys
-
-
-def is_duplicate_media(chat_id, message):
-    grp = get_group(chat_id)
-    keys = media_keys(message)
-    seen = set(grp.get("seen_media", []))
-    if any(k in seen for k in keys):
-        return True
-    grp["seen_media"].extend(k for k in keys if k not in seen)
-    save_db()
-    return False
-
-
-def delete_message(chat_id, message_id):
-    try:
-        bot.delete_message(chat_id, message_id)
-    except Exception:
-        pass
-
-
-def persistent_warning(chat_id, user_id):
-    grp = get_group(chat_id)
-    warnings = grp.setdefault("warnings", {})
-    key = str(user_id)
-    warnings[key] = int(warnings.get(key, 0)) + 1
-    save_db()
-    return warnings[key]
-
-# ================= FORWARDED MESSAGE HELPERS =================
-def extract_media_details(message):
-    kind = message.content_type
-    obj = getattr(message, kind, None)
-    if kind == "photo" and message.photo:
-        obj = message.photo[-1]
-    if kind == "video_note":
-        obj = message.video_note
-    if kind == "voice":
-        obj = message.voice
-    if kind == "animation":
-        obj = message.animation
-    if kind == "audio":
-        obj = message.audio
-    if kind == "document":
-        obj = message.document
-    if kind == "sticker":
-        obj = message.sticker
-    if kind == "video":
-        obj = message.video
-    if not obj or not getattr(obj, "file_id", None):
-        return None
-    return obj
-
-
-def get_forward_source(message):
-    source_chat = getattr(message, "forward_from_chat", None)
-    source_message_id = getattr(message, "forward_from_message_id", None)
-    origin = getattr(message, "forward_origin", None)
-    if origin:
-        # New Bot API forward_origin variants: channel posts expose .chat;
-        # group-origin forwards can expose .sender_chat.
-        origin_chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
-        if origin_chat:
-            source_chat = source_chat or origin_chat
-            source_message_id = source_message_id or getattr(origin, "message_id", None)
-    if source_chat and source_message_id:
-        return source_chat, source_message_id
-    return None, None
-
-# ================= AUTO GROUP SETUP =================
-TOPIC_NAMES = [
-    ("videos", "Videos"),
-    ("pics", "Pics"),
-    ("long_videos", "Long Videos"),
-    ("links", "Links"),
-    ("docs", "Documents"),
-]
-
-
-def automatic_group_setup(chat_id, title):
-    """Register/activate group only. Never create topics automatically."""
-    if str(chat_id) not in db["groups"] and len(db["groups"]) >= MAX_GROUPS:
-        raise RuntimeError(f"Group limit reached ({MAX_GROUPS}).")
-    grp = get_group(chat_id, title)
-    chat = bot.get_chat(chat_id)
-    forum = bool(getattr(chat, "is_forum", False))
-    grp["forum_enabled"] = forum
-    grp["title"] = title or grp.get("title", "Group")
-    grp["expires_at"] = max(float(grp.get("expires_at", 0) or 0),
-                            time.time() + DEFAULT_NEW_GROUP_DAYS * 86400)
-    grp["auto_setup_done"] = True
-    grp["setup_pending"] = forum
-    if not forum:
-        grp["topic_sorting_enabled"] = False
-    save_db()
-    return forum
-
-
-@bot.message_handler(commands=["start"])
-def start_cmd(message):
-    if message.chat.type in ("group", "supergroup"):
-        if not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-            auto_delete(message.chat.id, message.message_id, 3)
-            return
-        try:
-            forum = automatic_group_setup(message.chat.id, message.chat.title or "Group")
-            if forum:
-                kb = InlineKeyboardMarkup(row_width=1)
-                kb.add(InlineKeyboardButton("Use existing topics", callback_data=f"topic_existing:{message.chat.id}"))
-                kb.add(InlineKeyboardButton("Create new topics", callback_data=f"topic_create:{message.chat.id}"))
-                kb.add(InlineKeyboardButton("Skip topic sorting", callback_data=f"topic_skip:{message.chat.id}"))
-                reply = safe_send(message.chat.id,
-                    "✅ Group registered and activated.\n\nTopic sorting setup: choose one option.\n"
-                    "• Existing topics: Bhalu will not create anything. Register each topic once using its /set command.\n"
-                    "• Create new topics: Bhalu creates them only after your confirmation.\n"
-                    "• Skip: all other bot features continue working.", reply_to_message_id=message.message_id, reply_markup=kb)
-                auto_delete(message.chat.id, message.message_id, 15)
-                if reply:
-                    auto_delete(message.chat.id, reply.message_id, 300)
-            else:
-                grp = get_group(message.chat.id)
-                grp["topic_sorting_enabled"] = False
-                save_db()
-                command_reply(message,
-                    "✅ Group registered and activated.\nForum mode is OFF. Bhalu will not create topics.\n"
-                    "Enable Forum mode in group settings and send /start again if you want topic sorting.\n"
-                    "All other features remain active.", 15)
-        except Exception as exc:
-            log.exception("Group setup failed")
-            command_reply(message, "❌ Setup error: " + html.escape(str(exc)), 15)
+async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str):
+    owner_id = get_owner_id()
+    if not owner_id:
         return
-
-    if message.chat.type == "private":
-        parts = (message.text or "").split(maxsplit=1)
-        if len(parts) == 2 and parts[1].startswith("transfer_"):
-            try:
-                dest_id = int(parts[1].split("_", 1)[1])
-                if str(dest_id) not in db["groups"]:
-                    safe_send(message.chat.id, "Destination group registered nahi hai.")
-                    return
-                if not is_group_active(dest_id):
-                    safe_send(message.chat.id, "Destination group ka subscription inactive hai.")
-                    return
-                if not is_admin(dest_id, message.from_user.id):
-                    safe_send(message.chat.id, "Sirf destination group admin transfer start kar sakta hai.")
-                    return
-                transfer_sessions[message.from_user.id] = {
-                    "destination": dest_id, "step": "first", "source": None, "start": None
-                }
-                safe_send(message.chat.id,
-                    "📦 Media Transfer Wizard\n\n"
-                    "Step 1/2: Source group ka FIRST media message yahan forward karo.\n"
-                    "Uske baad usi source group ka LAST media forward karna.")
-            except Exception:
-                log.exception("Transfer deep-link failed")
-                safe_send(message.chat.id, "Invalid transfer request.")
-            return
-
-        safe_send(message.chat.id,
-                  "👋 Bhalu Multi-Group Bot\n"
-                  "• /myid: show User ID, Chat ID and Topic ID\n"
-                  "• Send photo/video/document here to get File ID and message details\n"
-                  "• Forward a channel/group post here to get original Channel ID and Message ID\n"
-                  "• Run /transfer in a registered destination group to start media transfer.")
-        auto_delete(message.chat.id, message.message_id, 2)
-
-
-@bot.callback_query_handler(func=lambda call: (call.data or "").startswith(("topic_existing:", "topic_create:", "topic_skip:")))
-def topic_setup_callback(call):
     try:
-        action, raw_chat_id = call.data.split(":", 1)
-        chat_id = int(raw_chat_id)
-        if call.message.chat.id != chat_id or not call.from_user or not is_admin(chat_id, call.from_user.id):
-            bot.answer_callback_query(call.id, "Only a group admin can choose this.", show_alert=True)
-            return
-        grp = get_group(chat_id)
-        if action == "topic_existing":
-            grp["topic_sorting_enabled"] = True
-            grp["setup_pending"] = False
-            save_db()
-            response = ("Existing topics selected. Bhalu will NOT create new topics.\n"
-                        "Register each existing topic by sending the matching command inside it:\n"
-                        "/setpics  /setvideos  /setlong  /setlinks  /setdocs\n"
-                        "Telegram does not provide bots an API to list all existing topics, so each topic must be registered once.")
-        elif action == "topic_create":
-            chat = bot.get_chat(chat_id)
-            if not bool(getattr(chat, "is_forum", False)):
-                response = "Forum mode is OFF. Enable it in group settings first, then send /start again."
-            else:
-                created = []
-                for key, name in TOPIC_NAMES:
-                    if grp["topics"].get(key):
-                        continue
-                    topic = bot.create_forum_topic(chat_id, name)
-                    grp["topics"][key] = topic.message_thread_id
-                    created.append(name)
-                grp["forum_enabled"] = True
-                grp["topic_sorting_enabled"] = True
-                grp["setup_pending"] = False
-                save_db()
-                response = "Created after your approval: " + (", ".join(created) if created else "All required topics were already registered.")
+        await context.bot.send_message(chat_id=owner_id, text=text, parse_mode="HTML")
+    except TelegramError as e:
+        logger.warning(f"Owner notification failed: {e}")
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip().rstrip(".,!?)")
+    url = re.sub(r"^https?://", "", url, flags=re.IGNORECASE)
+    url = re.sub(r"^www\.", "", url, flags=re.IGNORECASE)
+    return url.lower()
+
+
+def extract_urls(text: str):
+    if not text:
+        return []
+    return [m.group(0) for m in URL_REGEX.finditer(text)]
+
+
+def has_external_group_or_bot_link(text: str) -> bool:
+    if not text:
+        return False
+    return bool(EXTERNAL_TG_REGEX.search(text))
+
+
+# ==================== WARNING & PUNISHMENT SYSTEM ====================
+async def issue_warning(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user,
+    is_external_link: bool = False,
+):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT count FROM warnings WHERE chat_id = ? AND user_id = ?",
+        (chat_id, user.id),
+    )
+    row = cur.fetchone()
+    new_count = (row["count"] if row else 0) + 1
+    cur.execute(
+        """
+        INSERT INTO warnings (chat_id, user_id, count)
+        VALUES (?, ?, ?)
+        ON CONFLICT(chat_id, user_id) DO UPDATE SET count = excluded.count
+        """,
+        (chat_id, user.id, new_count),
+    )
+    conn.commit()
+    conn.close()
+
+    mention = user.mention_html()
+    thread_id = update.effective_message.message_thread_id if update.effective_message else None
+
+    try:
+        if new_count == 1:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text=f"{mention} sudhr ja",
+                parse_mode="HTML",
+            )
+        elif new_count == 2:
+            if is_external_link:
+                until = datetime.now(timezone.utc) + timedelta(days=1)
+                await context.bot.restrict_chat_member(
+                    chat_id=chat_id,
+                    user_id=user.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                    until_date=until,
+                )
+            await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text=f"{mention} BKL maan ja",
+                parse_mode="HTML",
+            )
         else:
-            grp["topic_sorting_enabled"] = False
-            grp["setup_pending"] = False
-            save_db()
-            response = "Topic sorting skipped. All other bot features remain active."
-        try:
-            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
-        except Exception:
-            pass
-        bot.answer_callback_query(call.id, "Saved")
-        safe_send(chat_id, response)
-    except Exception:
-        log.exception("Topic setup callback failed")
-        bot.answer_callback_query(call.id, "Setup failed. Check bot permissions.", show_alert=True)
-
-# ================= ID TOOLS =================
-@bot.message_handler(commands=["myid"])
-def my_id_cmd(message):
-    uid = message.from_user.id if message.from_user else 0
-    tid = getattr(message, "message_thread_id", None)
-    reply = safe_send(message.chat.id,
-                      f"Your User ID: `{uid}`\nChat ID: `{message.chat.id}`\nTopic ID: `{tid}`",
-                      parse_mode="Markdown", reply_to_message_id=message.message_id)
-    if message.chat.type != "private":
-        auto_delete(message.chat.id, message.message_id, 10)
-        if reply:
-            auto_delete(message.chat.id, reply.message_id, 10)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                text=f"{mention} bhag madarchod",
+                parse_mode="HTML",
+            )
+            await context.bot.ban_chat_member(chat_id=chat_id, user_id=user.id)
+    except TelegramError as e:
+        logger.warning(f"Warning action error in {chat_id}: {e}")
 
 
-@bot.message_handler(chat_types=["private"], content_types=["photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker"])
-def private_media_id(message):
-    uid = message.from_user.id if message.from_user else 0
-    session = transfer_sessions.get(uid)
-
-    if session:
-        source_chat, source_mid = get_forward_source(message)
-        if not source_chat or not source_mid:
-            safe_send(message.chat.id, "❌ Ye forwarded media nahi hai. Source group se media forward karo.")
-            return
-
-        if session["step"] == "first":
-            session["source"] = source_chat.id
-            session["start"] = int(source_mid)
-            session["step"] = "last"
-            safe_send(message.chat.id,
-                      f"✅ First media received.\nSource Chat ID: `{source_chat.id}`\nFirst Message ID: `{source_mid}`\n\n"
-                      "Step 2/2: Ab isi source group ka LAST media forward karo.", parse_mode="Markdown")
-            return
-
-        if session["step"] == "last":
-            if source_chat.id != session["source"]:
-                safe_send(message.chat.id, "❌ Dono forwarded media same source group se hone chahiye.")
-                return
-            start = int(session["start"])
-            end = int(source_mid)
-            dest_id = int(session["destination"])
-            if end < start:
-                safe_send(message.chat.id, "❌ Last media ka message ID first media se chhota hai.")
-                return
-            if end - start > 20000:
-                safe_send(message.chat.id, "❌ Maximum range 20,000 messages hai.")
-                return
-            if active_transfers.get(dest_id):
-                transfer_sessions.pop(uid, None)
-                safe_send(message.chat.id, "Destination group mein transfer already running hai.")
-                return
-
-            transfer_sessions.pop(uid, None)
-            active_transfers[dest_id] = True
-            transfer_stats[dest_id] = {"sent": 0, "skipped": 0, "failed": 0, "current": start, "end": end}
-            safe_send(message.chat.id,
-                      f"🚀 Transfer started!\nSource: `{source_chat.id}`\nDestination: `{dest_id}`\n"
-                      f"Range: `{start} - {end}`\n\nOnly media will be copied. Text and captions will be ignored.",
-                      parse_mode="Markdown")
-
-            def worker():
-                topics = dict(get_group(dest_id).get("topics", {}))
-                media_types = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
-                for mid in range(start, end + 1):
-                    if not active_transfers.get(dest_id):
-                        break
-                    transfer_stats[dest_id]["current"] = mid
-                    temp = None
-                    try:
-                        # The bot must be in the source chat and permitted to access/forward its messages.
-                        temp = bot.forward_message(dest_id, source_chat.id, mid, disable_notification=True)
-                        if temp.content_type not in media_types:
-                            delete_message(dest_id, temp.message_id)
-                            transfer_stats[dest_id]["skipped"] += 1
-                            continue
-                        if is_duplicate_media(dest_id, temp):
-                            delete_message(dest_id, temp.message_id)
-                            transfer_stats[dest_id]["skipped"] += 1
-                            continue
-                        delete_message(dest_id, temp.message_id)
-                        send_transferred_media(dest_id, topics, temp)
-                        transfer_stats[dest_id]["sent"] += 1
-                        time.sleep(1.0)
-                    except telebot.apihelper.ApiTelegramException as exc:
-                        if temp:
-                            delete_message(dest_id, temp.message_id)
-                        transfer_stats[dest_id]["failed"] += 1
-                        if getattr(exc, "error_code", None) == 429:
-                            try:
-                                wait = int(exc.result_json.get("parameters", {}).get("retry_after", 15))
-                            except Exception:
-                                wait = 15
-                            time.sleep(wait + 1)
-                        else:
-                            log.warning("Transfer message %s failed: %s", mid, exc)
-                            time.sleep(0.5)
-                    except Exception:
-                        log.exception("Transfer message %s failed", mid)
-                        transfer_stats[dest_id]["failed"] += 1
-                        if temp:
-                            delete_message(dest_id, temp.message_id)
-                        time.sleep(0.5)
-
-                active_transfers[dest_id] = False
-                st = transfer_stats[dest_id]
-                safe_send(uid,
-                          f"✅ Transfer finished/stopped.\n\nSent: {st['sent']}\n"
-                          f"Skipped (text/duplicates): {st['skipped']}\nFailed: {st['failed']}\n"
-                          f"Last checked ID: {st['current']}")
-
-            threading.Thread(target=worker, daemon=True).start()
-            return
-
-    obj = extract_media_details(message)
-    if not obj:
-        safe_send(message.chat.id, "Media details could not be read.")
+# ==================== BOT ADDED TO GROUP (OWNER TELEMETRY) ====================
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    result = update.my_chat_member
+    if not result:
         return
-    lines = [
-        "📦 Media details",
-        f"File ID: `{obj.file_id}`",
-        f"DM Message ID: `{message.message_id}`",
-        f"DM Chat ID: `{message.chat.id}`",
-        f"Media Type: `{message.content_type}`",
+
+    chat = result.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+
+    new_status = result.new_chat_member.status
+    old_status = result.old_chat_member.status
+
+    if old_status in ("left", "kicked") and new_status in ("member", "administrator"):
+        actor = result.from_user
+        adder_info = f"{actor.full_name} (@{actor.username or 'no_username'}, ID: <code>{actor.id}</code>)"
+        ensure_group(chat.id, chat.title or "Unnamed", adder_info)
+
+        try:
+            member_count = await context.bot.get_chat_member_count(chat.id)
+        except TelegramError:
+            member_count = "Unknown"
+
+        await notify_owner(
+            context,
+            f"🆕 <b>Bhalu Added to New Group!</b>\n"
+            f"📌 <b>Group:</b> {chat.title}\n"
+            f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>\n"
+            f"👥 <b>Members:</b> {member_count}\n"
+            f"👤 <b>Added By:</b> {adder_info}\n"
+            f"⚙️ <b>Status:</b> {new_status}",
+        )
+
+
+# ==================== COMMANDS: /setowner, /start, /groups, /id, /lockname ====================
+async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
+
+    if get_owner_id() != 0:
+        await update.message.reply_text("❌ Owner pehle se set hai!")
+        return
+
+    if not context.args or context.args[0] != OWNER_SECRET:
+        await update.message.reply_text(
+            f"⚠️ Galat secret code. Usage:\n<code>/setowner {OWNER_SECRET}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    uid = update.effective_user.id
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO bot_config (key, value) VALUES ('owner_id', ?)",
+        (str(uid),),
+    )
+    conn.commit()
+    conn.close()
+
+    await update.message.reply_text(
+        f"👑 <b>Owner Set Ho Gaya!</b>\nTumhari ID: <code>{uid}</code>\nAb saare groups ke updates aur <code>/groups</code> stats tumhe milenge.",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if chat.type == "private":
+        await update.message.reply_text(
+            "🐻 <b>Bhalu Bot Active!</b>\n\n"
+            "Mujhe kisi bhi Forum Group me Admin bana kar add karo aur wahan <code>/start</code> chalao.\n\n"
+            "• <b>Commands:</b>\n"
+            "<code>/setowner bhalu123</code> - DM me owner set karne ke liye\n"
+            "<code>/groups</code> - Active groups aur stats dekhne ke liye (Owner)\n"
+            "<code>/start</code> - Group setup menu\n"
+            "<code>/setpics</code>, <code>/setvideos</code>, <code>/setlongvideos</code>, <code>/setlinks</code>, <code>/setcaptions</code> - Existing topics set karne ke liye\n"
+            "<code>/lockname Naya Naam</code> - Group ya topic ka locked naam update karne ke liye\n"
+            "<code>/setstart</code> & <code>/setend</code> - Source group me reply karke range set karein\n"
+            "<code>/transfer</code> - Destination group me media transfer shuru karein\n"
+            "<code>/id</code> - Chat aur Topic ID dekhne ke liye",
+            parse_mode="HTML",
+        )
+        return
+
+    if not await is_user_admin(context, chat.id, user.id):
+        await update.message.reply_text("❌ Sirf Admins hi setup chala sakte hain.")
+        return
+
+    adder_info = f"{user.full_name} (@{user.username or 'no_username'}, ID: <code>{user.id}</code>)"
+    is_new = ensure_group(chat.id, chat.title or "Unnamed", adder_info)
+
+    if is_new:
+        try:
+            member_count = await context.bot.get_chat_member_count(chat.id)
+        except TelegramError:
+            member_count = "Unknown"
+        await notify_owner(
+            context,
+            f"🚀 <b>Group Setup Started (/start)</b>\n"
+            f"📌 <b>Group:</b> {chat.title}\n"
+            f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>\n"
+            f"👥 <b>Members:</b> {member_count}\n"
+            f"👤 <b>Admin:</b> {adder_info}",
+        )
+
+    keyboard = [
+        [InlineKeyboardButton("📂 Use existing topics", callback_data="setup_existing")],
+        [InlineKeyboardButton("✨ Create new topics", callback_data="setup_create")],
+        [InlineKeyboardButton("⏭ Skip", callback_data="setup_skip")],
     ]
-    if getattr(obj, "file_unique_id", None):
-        lines.append(f"File Unique ID: `{obj.file_unique_id}`")
-    source_chat, source_mid = get_forward_source(message)
-    if source_chat and source_mid:
-        lines.extend(["", "📨 Original forwarded post", f"Source Chat ID: `{source_chat.id}`", f"Original Message ID: `{source_mid}`"])
-    safe_send(message.chat.id, "\n".join(lines), parse_mode="Markdown")
+    await update.message.reply_text(
+        "🐻 <b>Bhalu Setup</b>\n\nTopics ka kaise setup karna hai? Neeche se select karein:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML",
+    )
 
 
-@bot.message_handler(chat_types=["private"], content_types=["text"])
-def private_text_detector(message):
-    if (message.text or "").startswith("/"):
+async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    chat = query.message.chat
+    user = query.from_user
+
+    if not await is_user_admin(context, chat.id, user.id):
+        await query.answer("Sirf Admins use kar sakte hain!", show_alert=True)
         return
-    source_chat, source_mid = get_forward_source(message)
-    if source_chat and source_mid:
-        safe_send(message.chat.id,
-                  f"Forwarded source: {getattr(source_chat, 'title', 'Chat')}\n"
-                  f"Source Chat ID: `{source_chat.id}`\nOriginal Message ID: `{source_mid}`",
-                  parse_mode="Markdown")
+
+    await query.answer()
+    ensure_group(chat.id, chat.title or "Unnamed")
+    choice = query.data
+
+    if choice == "setup_existing":
+        update_group_field(chat.id, "setup_mode", "existing")
+        await query.edit_message_text(
+            "📂 <b>Use Existing Topics Selected!</b>\n\n"
+            "Ab apne har topic ke andar jaakar ye commands bhejein:\n"
+            "• <code>/setpics</code> — Pics topic me\n"
+            "• <code>/setvideos</code> — Videos topic me\n"
+            "• <code>/setlongvideos</code> — Long Videos (>20m) topic me\n"
+            "• <code>/setlinks</code> — Links topic me\n"
+            "• <code>/setcaptions</code> — Captions topic me",
+            parse_mode="HTML",
+        )
+
+    elif choice == "setup_create":
+        if not getattr(chat, "is_forum", False):
+            await query.edit_message_text(
+                "⚠️ Is group me <b>Topics (Forum)</b> enable nahi hain!\n"
+                "Pehle Group Settings -> Edit -> <b>Topics</b> ON karein, phir <code>/start</code> chalayein.",
+                parse_mode="HTML",
+            )
+            return
+
+        topics_to_create = [
+            ("pics_topic", "pics_name", "Pics"),
+            ("videos_topic", "videos_name", "Videos"),
+            ("long_videos_topic", "long_videos_name", "Long Videos"),
+            ("links_topic", "links_name", "Links"),
+            ("captions_topic", "captions_name", "Captions"),
+        ]
+
+        created_list = []
+        for col_id, col_name, default_title in topics_to_create:
+            try:
+                topic = await context.bot.create_forum_topic(chat_id=chat.id, name=default_title)
+                update_group_field(chat.id, col_id, topic.message_thread_id)
+                update_group_field(chat.id, col_name, default_title)
+                created_list.append(f"✅ <b>{default_title}</b> (ID: <code>{topic.message_thread_id}</code>)")
+            except TelegramError as e:
+                created_list.append(f"❌ <b>{default_title}</b>: {e}")
+
+        update_group_field(chat.id, "setup_mode", "topics")
+        await query.edit_message_text(
+            "✨ <b>Topics Setup Complete!</b>\n\n" + "\n".join(created_list),
+            parse_mode="HTML",
+        )
+
+    elif choice == "setup_skip":
+        update_group_field(chat.id, "setup_mode", "skip")
+        await query.edit_message_text(
+            "⏭ <b>Topics Setup Skipped!</b>\n"
+            "Moderation, custom warnings, aur group name lock active hain.",
+            parse_mode="HTML",
+        )
+
+
+async def set_topic_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, col_id: str, col_name: str, label: str):
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+
+    if chat.type not in ("group", "supergroup"):
+        return
+    if not await is_user_admin(context, chat.id, user.id):
+        return
+
+    thread_id = msg.message_thread_id
+    if not thread_id:
+        await msg.reply_text("⚠️ Ye command kisi topic ke andar jaakar chalayein (General me nahi).")
+        return
+
+    ensure_group(chat.id, chat.title or "Unnamed")
+    update_group_field(chat.id, "setup_mode", "topics")
+    update_group_field(chat.id, col_id, thread_id)
+
+    topic_title = label
+    if msg.reply_to_message and msg.reply_to_message.forum_topic_created:
+        topic_title = msg.reply_to_message.forum_topic_created.name
+    update_group_field(chat.id, col_name, topic_title)
+
+    await msg.reply_text(
+        f"✅ <b>{label}</b> topic set & locked! (Topic ID: <code>{thread_id}</code>)",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_setpics(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "pics_topic", "pics_name", "Pics")
+
+
+async def cmd_setvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "videos_topic", "videos_name", "Videos")
+
+
+async def cmd_setlongvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "long_videos_topic", "long_videos_name", "Long Videos")
+
+
+async def cmd_setlinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "links_topic", "links_name", "Links")
+
+
+async def cmd_setcaptions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "captions_topic", "captions_name", "Captions")
+
+
+async def cmd_lockname(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+
+    if chat.type not in ("group", "supergroup"):
+        return
+    if not await is_user_admin(context, chat.id, user.id):
+        return
+
+    new_name = " ".join(context.args).strip()
+    if not new_name:
+        await msg.reply_text("Usage: <code>/lockname Naya Naam</code>", parse_mode="HTML")
+        return
+
+    grp = get_group(chat.id)
+    if not grp:
+        ensure_group(chat.id, chat.title or new_name)
+        grp = get_group(chat.id)
+
+    thread_id = msg.message_thread_id
+    if thread_id:
+        topic_map = {
+            grp.get("pics_topic"): "pics_name",
+            grp.get("videos_topic"): "videos_name",
+            grp.get("long_videos_topic"): "long_videos_name",
+            grp.get("links_topic"): "links_name",
+            grp.get("captions_topic"): "captions_name",
+        }
+        col = topic_map.get(thread_id)
+        if not col:
+            await msg.reply_text("⚠️ Ye topic bot me registered nahi hai.")
+            return
+        try:
+            await context.bot.edit_forum_topic(chat_id=chat.id, message_thread_id=thread_id, name=new_name)
+            update_group_field(chat.id, col, new_name)
+            await msg.reply_text(f"🔒 Topic name updated & locked to: <b>{new_name}</b>", parse_mode="HTML")
+        except TelegramError as e:
+            await msg.reply_text(f"❌ Error: {e}")
     else:
-        safe_send(message.chat.id, "Bhalu bot\n/myid: show IDs\nSend media here to get File ID.\nForward a group post here to get its original source and message IDs.")
+        try:
+            await context.bot.set_chat_title(chat_id=chat.id, title=new_name)
+            update_group_field(chat.id, "locked_title", new_name)
+            update_group_field(chat.id, "title", new_name)
+            await msg.reply_text(f"🔒 Group name updated & locked to: <b>{new_name}</b>", parse_mode="HTML")
+        except TelegramError as e:
+            await msg.reply_text(f"❌ Error: {e}")
 
-# ================= OWNER / SUBSCRIPTION COMMANDS =================
-@bot.message_handler(commands=["setowner"])
-def set_owner_cmd(message):
-    if not message.from_user:
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    msg = update.effective_message
+    thread_id = msg.message_thread_id or "General (None)"
+    await msg.reply_text(
+        f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>\n"
+        f"🧵 <b>Topic ID:</b> <code>{thread_id}</code>\n"
+        f"👤 <b>Your ID:</b> <code>{update.effective_user.id}</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = get_owner_id()
+    if not owner_id or update.effective_user.id != owner_id:
         return
-    current = get_owner_id()
-    if current == 0:
-        db["owner_id"] = message.from_user.id
-        save_db()
-        safe_send(message.chat.id, "Owner locked successfully.")
-    elif message.from_user.id == current:
-        safe_send(message.chat.id, "You are already the owner.")
-    else:
-        safe_send(message.chat.id, "Owner is already configured.")
-    if message.chat.type != "private":
-        auto_delete(message.chat.id, message.message_id, 8)
 
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM groups")
+    rows = cur.fetchall()
+    conn.close()
 
-@bot.message_handler(commands=["activate"])
-def activate_cmd(message):
-    if not message.from_user or not is_owner(message.from_user.id):
+    if not rows:
+        await update.message.reply_text("Abhi koi group registered nahi hai.")
         return
-    parts = (message.text or "").split()
+
+    lines = [f"📊 <b>Active Groups ({len(rows)}):</b>\n"]
+    for r in rows:
+        try:
+            m_count = await context.bot.get_chat_member_count(r["chat_id"])
+        except TelegramError:
+            m_count = "?"
+        lines.append(
+            f"• <b>{r['title']}</b> (<code>{r['chat_id']}</code>)\n"
+            f"  👥 Members: {m_count} | Mode: {r['setup_mode']}\n"
+            f"  👤 Added by: {r['added_by']}\n"
+            f"  📈 Sorted: Pics({r['stats_pics']}) | Vid({r['stats_videos']}) | "
+            f"Long({r['stats_long']}) | Links({r['stats_links']}) | Cap({r['stats_captions']})\n"
+        )
+
+    full_text = "\n".join(lines)
+    for i in range(0, len(full_text), 4000):
+        await update.message.reply_text(full_text[i : i + 4000], parse_mode="HTML")
+
+
+# ==================== NAME LOCK ENFORCER ====================
+async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or chat.type not in ("group", "supergroup"):
+        return
+
+    grp = get_group(chat.id)
+    if not grp:
+        return
+
+    # 1. Group Title Lock
+    if msg.new_chat_title:
+        locked_title = grp.get("locked_title")
+        if locked_title and msg.new_chat_title != locked_title:
+            try:
+                await context.bot.set_chat_title(chat_id=chat.id, title=locked_title)
+            except TelegramError as e:
+                logger.warning(f"Failed to revert group title: {e}")
+
+    # 2. Topic Name Lock
+    if msg.forum_topic_edited and msg.forum_topic_edited.name:
+        thread_id = msg.message_thread_id
+        topic_name_map = {
+            grp.get("pics_topic"): grp.get("pics_name"),
+            grp.get("videos_topic"): grp.get("videos_name"),
+            grp.get("long_videos_topic"): grp.get("long_videos_name"),
+            grp.get("links_topic"): grp.get("links_name"),
+            grp.get("captions_topic"): grp.get("captions_name"),
+        }
+        expected_name = topic_name_map.get(thread_id)
+        if expected_name and msg.forum_topic_edited.name != expected_name:
+            try:
+                await context.bot.edit_forum_topic(
+                    chat_id=chat.id,
+                    message_thread_id=thread_id,
+                    name=expected_name,
+                )
+            except TelegramError as e:
+                logger.warning(f"Failed to revert topic name: {e}")
+
+
+# ==================== MEDIA TRANSFER (/setstart, /setend, /transfer) ====================
+async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if not msg.reply_to_message:
+        await msg.reply_text(
+            "⚠️ Jis message se transfer shuru karna hai us par Reply karke <code>/setstart</code> likhein.",
+            parse_mode="HTML",
+        )
+        return
+
+    start_id = msg.reply_to_message.message_id
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO transfer_state (user_id, source_chat_id, start_msg_id)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            source_chat_id = excluded.source_chat_id,
+            start_msg_id = excluded.start_msg_id
+        """,
+        (user.id, chat.id, start_id),
+    )
+    conn.commit()
+    conn.close()
+
     try:
-        if message.chat.type == "private":
-            if len(parts) < 3:
-                raise ValueError
-            target, days = int(parts[1]), int(parts[2])
-        else:
-            target = message.chat.id
-            days = int(parts[1]) if len(parts) > 1 else 30
-        if days < 1:
-            raise ValueError
-    except ValueError:
-        command_reply(message, "Format: /activate <chat_id> <days> in DM, or /activate <days> in group")
-        return
-    grp = get_group(target, message.chat.title if message.chat.type != "private" else f"Group {target}")
-    grp["expires_at"] = int(time.time()) + days * 86400
-    save_db()
-    command_reply(message, f"Subscription activated for {html.escape(grp['title'])} ({target}) for {days} days.")
-
-
-@bot.message_handler(commands=["deactivate"])
-def deactivate_cmd(message):
-    if not message.from_user or not is_owner(message.from_user.id):
-        return
-    try:
-        target = int(message.text.split()[1]) if message.chat.type == "private" else message.chat.id
-    except Exception:
-        target = message.chat.id
-    get_group(target)["expires_at"] = 0
-    save_db()
-    command_reply(message, f"Subscription deactivated for {target}.")
-
-
-@bot.message_handler(commands=["plan"])
-def plan_cmd(message):
-    if message.chat.type == "private":
-        return
-    grp = get_group(message.chat.id, message.chat.title or "Group")
-    remain = grp.get("expires_at", 0) - time.time()
-    command_reply(message, f"Plan active: {remain/86400:.1f} days remaining." if remain > 0 else "Plan expired / inactive.")
-
-
-@bot.message_handler(commands=["groups"])
-def groups_cmd(message):
-    if not message.from_user or not is_owner(message.from_user.id):
-        return
-    lines = ["Registered groups:"]
-    for cid, grp in db["groups"].items():
-        rem = grp.get("expires_at", 0) - time.time()
-        lines.append(f"{grp.get('title','Group')} | {cid} | {'Active '+str(round(rem/86400,1))+'d' if rem>0 else 'Expired'}")
-    safe_send(message.chat.id, "\n".join(lines))
-
-# ================= TOPIC COMMANDS =================
-@bot.message_handler(commands=["setpics", "setvideos", "setlong", "setlinks", "setdocs"])
-def set_topic_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-        return
-    tid = getattr(message, "message_thread_id", None)
-    if not tid:
-        command_reply(message, "Run this command inside the relevant forum topic.")
-        return
-    cmd = message.text.split()[0].split("@")[0].lstrip("/").lower()
-    mapping = {"setpics": "pics", "setvideos": "videos", "setlong": "long_videos", "setlinks": "links", "setdocs": "docs"}
-    grp = get_group(message.chat.id, message.chat.title or "Group")
-    grp["topics"][mapping[cmd]] = tid
-    grp["forum_enabled"] = True
-    grp["topic_sorting_enabled"] = True
-    grp["setup_pending"] = False
-    save_db()
-    command_reply(message, f"{mapping[cmd]} topic saved: {tid}")
-
-
-@bot.message_handler(commands=["setup"])
-def setup_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-        return
-    grp = get_group(message.chat.id)
-    lines = [f"Subscription: {'Active' if is_group_active(message.chat.id) else 'Inactive'}",
-             f"Forum mode: {'ON' if grp.get('forum_enabled') else 'OFF (topic sorting skipped)'}",
-             f"Topic sorting: {'ON' if grp.get('topic_sorting_enabled') else 'OFF'}"]
-    for key in ("pics", "videos", "long_videos", "links", "docs"):
-        lines.append(f"{key}: {grp['topics'].get(key) or 'Not set / not applicable'}")
-    command_reply(message, "\n".join(lines))
-
-# ================= ADMIN TOOLS =================
-@bot.message_handler(commands=["resetdb", "resetlinks"])
-def reset_seen_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-        return
-    grp = get_group(message.chat.id)
-    if message.text.split()[0].split("@")[0] == "/resetdb":
-        grp["seen_media"] = []
-    else:
-        grp["seen_links"] = []
-    save_db()
-    command_reply(message, "Duplicate memory cleared.")
-
-
-@bot.message_handler(commands=["unban", "resetwarn"])
-def reset_user_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id) or not message.reply_to_message:
-        return
-    target = message.reply_to_message.from_user
-    if not target:
-        return
-    grp = get_group(message.chat.id)
-    grp.setdefault("warnings", {}).pop(str(target.id), None)
-    save_db()
-    try:
-        bot.unban_chat_member(message.chat.id, target.id, only_if_banned=True)
-    except Exception:
+        await msg.delete()
+    except TelegramError:
         pass
-    command_reply(message, "User warnings reset; unban attempted.")
 
-
-@bot.message_handler(commands=["stoptransfer"])
-def stop_transfer_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-        return
-    cid = message.chat.id
-    if active_transfers.get(cid):
-        active_transfers[cid] = False
-        command_reply(message, "Transfer stop requested.")
-    else:
-        command_reply(message, "No transfer is running.")
-
-
-@bot.message_handler(commands=["status"])
-def status_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-        return
-    cid = message.chat.id
-    grp = get_group(cid)
-    st = transfer_stats.get(cid, {"sent": 0, "skipped": 0, "failed": 0, "current": 0, "end": 0})
-    command_reply(message, f"Plan active: {is_group_active(cid)}\nTransfer active: {bool(active_transfers.get(cid))}\n"
-                           f"Progress: {st['current']}/{st['end']}\nSent: {st.get('sent', 0)} | Skipped: {st.get('skipped', 0)} | Failed: {st.get('failed', 0)}\n"
-                           f"Unique media: {len(grp.get('seen_media', []))}\nUnique links: {len(grp.get('seen_links', []))}")
-
-# ================= TRANSFER =================
-def send_transferred_media(dest_id, topics, forwarded):
-    """Copy media without captions; route it to the destination group's configured topics."""
-    kind = forwarded.content_type
-    tid = None
-    if kind == "photo":
-        tid = topics.get("pics")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_photo(dest_id, forwarded.photo[-1].file_id, **kwargs)
-    elif kind == "video":
-        is_long = (forwarded.video.duration or 0) > 1200
-        tid = topics.get("long_videos") if is_long else topics.get("videos")
-        tid = tid or topics.get("videos") or topics.get("long_videos")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_video(dest_id, forwarded.video.file_id, **kwargs)
-    elif kind == "document":
-        tid = topics.get("docs")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_document(dest_id, forwarded.document.file_id, **kwargs)
-    elif kind == "animation":
-        tid = topics.get("videos") or topics.get("long_videos")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_animation(dest_id, forwarded.animation.file_id, **kwargs)
-    elif kind == "audio":
-        tid = topics.get("docs")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_audio(dest_id, forwarded.audio.file_id, **kwargs)
-    elif kind == "voice":
-        tid = topics.get("docs")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_voice(dest_id, forwarded.voice.file_id, **kwargs)
-    elif kind == "video_note":
-        tid = topics.get("videos") or topics.get("long_videos")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_video_note(dest_id, forwarded.video_note.file_id, **kwargs)
-    elif kind == "sticker":
-        tid = topics.get("pics")
-        kwargs = {"message_thread_id": tid} if tid else {}
-        bot.send_sticker(dest_id, forwarded.sticker.file_id, **kwargs)
-
-
-@bot.message_handler(commands=["transfer"])
-def transfer_cmd(message):
-    if message.chat.type == "private" or not message.from_user or not is_admin(message.chat.id, message.from_user.id):
-        return
-    dest_id = message.chat.id
-    uid = message.from_user.id
-    if not is_group_active(dest_id):
-        command_reply(message, "Subscription inactive. Send /start as a group admin to register/activate.")
-        return
-    if dest_id == PRIMARY_GROUP_ID:
-        command_reply(message, "Run /transfer in the destination/backup group, not in the source group.")
-        return
-    if active_transfers.get(dest_id):
-        command_reply(message, "A transfer is already running.")
-        return
+    notice = await context.bot.send_message(
+        chat_id=chat.id,
+        message_thread_id=msg.message_thread_id,
+        text=f"✅ Start ID saved: <code>{start_id}</code>",
+        parse_mode="HTML",
+    )
+    await asyncio.sleep(4)
     try:
-        me = bot.get_me()
-        deep_link = f"https://t.me/{me.username}?start=transfer_{dest_id}"
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("📦 Open Bhalu DM", url=deep_link))
-        reply = safe_send(dest_id,
-                          "📦 Media transfer wizard\n\nOpen Bhalu DM. Forward the FIRST media from the source group, then forward the LAST media from the same source group.\n\nOnly media in that message-ID range will be copied. Text and captions are ignored.",
-                          reply_to_message_id=message.message_id, reply_markup=kb)
-        auto_delete(dest_id, message.message_id, 15)
-        if reply:
-            auto_delete(dest_id, reply.message_id, 120)
-    except Exception:
-        log.exception("Could not create transfer DM link")
-        command_reply(message, "Transfer wizard link create nahi ho paya. Bhalu ko DM mein /start bhejo.")
+        await notice.delete()
+    except TelegramError:
+        pass
 
-# ================= ALBUM HANDLING =================
-def flush_album(key):
-    with album_lock:
-        items = album_buffers.pop(key, [])
-        album_timers.pop(key, None)
-    if not items:
+
+async def cmd_setend(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if not msg.reply_to_message:
+        await msg.reply_text(
+            "⚠️ Jahan tak transfer karna hai us aakhiri message par Reply karke <code>/setend</code> likhein.",
+            parse_mode="HTML",
+        )
         return
-    chat_id = key[0]
-    grp = get_group(chat_id)
-    topic_id = grp["topics"].get("pics")
-    if not topic_id or not is_group_active(chat_id) or not grp.get("topic_sorting_enabled", False):
-        return
-    unique = []
-    for msg in items:
-        if is_duplicate_media(chat_id, msg):
-            delete_message(chat_id, msg.message_id)
-        else:
-            unique.append(msg)
-    if not unique:
-        return
-    for msg in unique:
-        delete_message(chat_id, msg.message_id)
+
+    end_id = msg.reply_to_message.message_id
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO transfer_state (user_id, source_chat_id, end_msg_id)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            source_chat_id = excluded.source_chat_id,
+            end_msg_id = excluded.end_msg_id
+        """,
+        (user.id, chat.id, end_id),
+    )
+    conn.commit()
+    conn.close()
+
     try:
-        media = [InputMediaPhoto(msg.photo[-1].file_id) for msg in unique[:10]]
-        if media:
-            bot.send_media_group(chat_id, media, message_thread_id=topic_id)
-    except Exception:
-        log.exception("Album forwarding failed")
-        for msg in unique:
+        await msg.delete()
+    except TelegramError:
+        pass
+
+    notice = await context.bot.send_message(
+        chat_id=chat.id,
+        message_thread_id=msg.message_thread_id,
+        text=f"✅ End ID saved: <code>{end_id}</code>\nAb destination group me jaakar <code>/transfer</code> chalayein.",
+        parse_mode="HTML",
+    )
+    await asyncio.sleep(4)
+    try:
+        await notice.delete()
+    except TelegramError:
+        pass
+
+
+async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+
+    if chat.type not in ("group", "supergroup"):
+        return
+    if not await is_user_admin(context, chat.id, user.id):
+        await msg.reply_text("❌ Sirf Admins transfer chala sakte hain.")
+        return
+
+    if chat.id in active_transfers:
+        await msg.reply_text("⏳ Is group me pehle se ek transfer chal raha hai.")
+        return
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM transfer_state WHERE user_id = ?", (user.id,))
+    state = cur.fetchone()
+    conn.close()
+
+    if not state or not state["source_chat_id"] or not state["start_msg_id"] or not state["end_msg_id"]:
+        await msg.reply_text(
+            "⚠️ Pehle source group me jaakar:\n"
+            "1. Pehle media par reply karke <code>/setstart</code>\n"
+            "2. Aakhiri media par reply karke <code>/setend</code> chalayein.",
+            parse_mode="HTML",
+        )
+        return
+
+    grp = get_group(chat.id)
+    if not grp or grp.get("setup_mode") != "topics":
+        await msg.reply_text(
+            "⚠️ Pehle is destination group me <code>/start</code> karke topics setup karein.",
+            parse_mode="HTML",
+        )
+        return
+
+    src_chat_id = state["source_chat_id"]
+    start_id = min(state["start_msg_id"], state["end_msg_id"])
+    end_id = max(state["start_msg_id"], state["end_msg_id"])
+
+    active_transfers.add(chat.id)
+    status_msg = await msg.reply_text(
+        f"🚀 <b>Transfer Started!</b>\nRange: <code>{start_id}</code> se <code>{end_id}</code> tak...",
+        parse_mode="HTML",
+    )
+
+    transferred = 0
+    skipped = 0
+
+    try:
+        for mid in range(start_id, end_id + 1):
             try:
-                bot.send_photo(chat_id, msg.photo[-1].file_id, message_thread_id=topic_id)
-            except Exception:
-                log.exception("Album fallback failed")
-
-
-def queue_album(message):
-    key = (message.chat.id, message.media_group_id)
-    with album_lock:
-        album_buffers.setdefault(key, []).append(message)
-        old = album_timers.get(key)
-        if old:
-            old.cancel()
-        timer = threading.Timer(ALBUM_WAIT_SECONDS, flush_album, args=(key,))
-        timer.daemon = True
-        album_timers[key] = timer
-        timer.start()
-
-# ================= GROUP MODERATION / SORTER =================
-@bot.message_handler(
-    func=lambda m: m.chat.type in ("group", "supergroup"),
-    content_types=["text", "photo", "video", "audio", "document", "sticker", "voice",
-                   "video_note", "animation", "location", "contact", "poll",
-                   "forum_topic_created", "forum_topic_edited"]
-)
-def manage_group(message):
-    if not message.from_user or message.from_user.is_bot:
-        return
-    cid = message.chat.id
-    if not is_group_active(cid):
-        return
-    if message.content_type in ("forum_topic_created", "forum_topic_edited"):
-        return
-
-    uid = message.from_user.id
-    admin = is_admin(cid, uid)
-    grp = get_group(cid, message.chat.title or "Group")
-    topics = grp["topics"] if grp.get("topic_sorting_enabled", False) else {}
-    thread_id = getattr(message, "message_thread_id", None)
-    sender = message.from_user.first_name or "Member"
-
-    mute_until = float(grp.setdefault("flood_mutes", {}).get(str(uid), 0) or 0)
-    if not admin and mute_until > time.time():
-        delete_message(cid, message.message_id)
-        return
-    elif mute_until and mute_until <= time.time():
-        grp["flood_mutes"].pop(str(uid), None)
-        save_db()
-
-    if not admin:
-        now = time.time()
-        q = flood_events.setdefault((cid, uid), [])
-        q[:] = [t for t in q if now - t <= FLOOD_WINDOW_SECONDS]
-        q.append(now)
-        if len(q) > FLOOD_MESSAGE_LIMIT:
-            delete_message(cid, message.message_id)
-            grp["flood_mutes"][str(uid)] = now + FLOOD_MUTE_SECONDS
-            persistent_warning(cid, uid)
-            save_db()
-            try:
-                bot.restrict_chat_member(cid, uid, until_date=int(now + FLOOD_MUTE_SECONDS), can_send_messages=False)
-            except Exception:
-                log.warning("Could not mute flood user %s in %s", uid, cid)
-            safe_send(cid, f"Flood protection: {html.escape(sender)} muted for {FLOOD_MUTE_SECONDS} seconds.",
-                      message_thread_id=thread_id)
-            q.clear()
-            return
-
-    urls = message_urls(message)
-    if urls and not admin:
-        delete_message(cid, message.message_id)
-        count = persistent_warning(cid, uid)
-        safe_send(cid, f"{html.escape(sender)}, links are allowed for admins only. Warning {count}.",
-                  message_thread_id=thread_id)
-        return
-
-    if urls and admin and topics.get("links"):
-        raw = message.text or message.caption or ""
-        if not mark_link_seen(cid, urls) and raw:
-            safe_send(cid, html.escape(raw), message_thread_id=topics["links"],
-                      disable_web_page_preview=False, parse_mode="HTML")
-        if message.content_type == "text":
-            delete_message(cid, message.message_id)
-            return
-
-    if message.content_type == "photo" and getattr(message, "media_group_id", None) and topics.get("pics"):
-        queue_album(message)
-        return
-
-    if message.content_type == "photo" and topics.get("pics"):
-        if thread_id == topics["pics"] and not message.caption:
-            return
-        if is_duplicate_media(cid, message):
-            delete_message(cid, message.message_id)
-            return
-        delete_message(cid, message.message_id)
-        try:
-            bot.send_photo(cid, message.photo[-1].file_id, message_thread_id=topics["pics"])
-        except Exception:
-            log.exception("Photo routing failed")
-        return
-
-    if message.content_type == "video" and (topics.get("videos") or topics.get("long_videos")):
-        target = topics["long_videos"] if (message.video.duration or 0) > 1200 and topics.get("long_videos") else (topics.get("videos") or topics.get("long_videos"))
-        if thread_id == target and not message.caption:
-            return
-        if is_duplicate_media(cid, message):
-            delete_message(cid, message.message_id)
-            return
-        delete_message(cid, message.message_id)
-        try:
-            bot.send_video(cid, message.video.file_id, message_thread_id=target)
-        except Exception:
-            log.exception("Video routing failed")
-        return
-
-    if message.content_type == "document" and topics.get("docs"):
-        if thread_id == topics["docs"] and not message.caption:
-            return
-        if is_duplicate_media(cid, message):
-            delete_message(cid, message.message_id)
-            return
-        delete_message(cid, message.message_id)
-        try:
-            bot.send_document(cid, message.document.file_id, message_thread_id=topics["docs"])
-        except Exception:
-            log.exception("Document routing failed")
-        return
-
-    special = [topics.get(k) for k in ("pics", "videos", "long_videos", "links", "docs") if topics.get(k)]
-    if thread_id in special:
-        delete_message(cid, message.message_id)
-        if message.content_type == "text" and (message.text or "").strip():
-            safe_send(cid, f"💬 {html.escape(sender)}: {html.escape(message.text)}", parse_mode="HTML")
-        return
-
-    if not admin and message.content_type == "text":
-        clean = (message.text or "").strip().lower()
-        key = (cid, uid)
-        if clean and user_last_text.get(key) == clean:
-            delete_message(cid, message.message_id)
-            count = persistent_warning(cid, uid)
-            if count >= 4:
+                temp = await context.bot.forward_message(
+                    chat_id=chat.id,
+                    from_chat_id=src_chat_id,
+                    message_id=mid,
+                )
                 try:
-                    bot.ban_chat_member(cid, uid)
-                except Exception:
-                    log.exception("Could not ban spam user")
-                grp["warnings"][str(uid)] = 0
-                save_db()
-                safe_send(cid, f"{html.escape(sender)} banned after repeated spam.")
-            else:
-                safe_send(cid, f"{html.escape(sender)}, repeated message detected. Warning {count}/4.")
+                    await temp.delete()
+                except TelegramError:
+                    pass
+
+                caption_text = temp.caption or ""
+
+                if temp.photo:
+                    photo = temp.photo[-1]
+                    await route_media_item(
+                        context=context,
+                        grp=grp,
+                        item_type="photo",
+                        unique_key=photo.file_unique_id,
+                        file_id=photo.file_id,
+                        caption=caption_text,
+                        sender_is_admin=True,
+                    )
+                    transferred += 1
+
+                elif temp.video:
+                    video = temp.video
+                    is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
+                    item_type = "long_video" if is_long else "video"
+                    await route_media_item(
+                        context=context,
+                        grp=grp,
+                        item_type=item_type,
+                        unique_key=video.file_unique_id,
+                        file_id=video.file_id,
+                        caption=caption_text,
+                        sender_is_admin=True,
+                    )
+                    transferred += 1
+                else:
+                    skipped += 1
+
+                await asyncio.sleep(0.6)
+
+            except RetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except BadRequest:
+                skipped += 1
+            except TelegramError:
+                skipped += 1
+
+        await status_msg.edit_text(
+            f"✅ <b>Transfer Complete!</b>\n"
+            f"📥 Sorted Media: <b>{transferred}</b>\n"
+            f"⏭ Skipped (text/deleted/duplicates): <b>{skipped}</b>",
+            parse_mode="HTML",
+        )
+    finally:
+        active_transfers.discard(chat.id)
+
+
+# ==================== CORE ROUTING & ADMIN PRIORITY DEDUP ====================
+async def route_media_item(
+    context: ContextTypes.DEFAULT_TYPE,
+    grp: dict,
+    item_type: str,  # "photo" | "video" | "long_video"
+    unique_key: str,
+    file_id: str,
+    caption: str,
+    sender_is_admin: bool,
+):
+    chat_id = grp["chat_id"]
+    if item_type == "photo":
+        target_topic = grp.get("pics_topic")
+        stat_col = "stats_pics"
+    elif item_type == "long_video":
+        target_topic = grp.get("long_videos_topic") or grp.get("videos_topic")
+        stat_col = "stats_long"
+    else:
+        target_topic = grp.get("videos_topic")
+        stat_col = "stats_videos"
+
+    if not target_topic:
+        return
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT * FROM media_items WHERE chat_id = ? AND item_type = ? AND unique_key = ?",
+        (chat_id, item_type, unique_key),
+    )
+    existing = cur.fetchone()
+
+    if existing:
+        if sender_is_admin and existing["is_admin"] == 0:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=existing["posted_msg_id"])
+            except TelegramError:
+                pass
+        else:
+            conn.close()
             return
-        user_last_text[key] = clean
 
-# ================= STARTUP =================
-if __name__ == "__main__":
-    save_db()
-    log.info("Bhalu Multi-Group Bot started")
-    while True:
+    try:
+        if item_type == "photo":
+            sent = await context.bot.send_photo(
+                chat_id=chat_id,
+                message_thread_id=target_topic,
+                photo=file_id,
+            )
+        else:
+            sent = await context.bot.send_video(
+                chat_id=chat_id,
+                message_thread_id=target_topic,
+                video=file_id,
+            )
+
+        cur.execute(
+            """
+            INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET
+                posted_msg_id = excluded.posted_msg_id,
+                is_admin = excluded.is_admin
+            """,
+            (chat_id, item_type, unique_key, target_topic, sent.message_id, 1 if sender_is_admin else 0),
+        )
+        conn.commit()
+        increment_stat(chat_id, stat_col)
+    except TelegramError as e:
+        logger.warning(f"Failed sending {item_type} in {chat_id}: {e}")
+    finally:
+        conn.close()
+
+    captions_topic = grp.get("captions_topic")
+    if caption and caption.strip() and captions_topic:
         try:
-            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
-        except Exception:
-            log.exception("Polling stopped; restarting in 5 seconds")
-            time.sleep(5)
+            if item_type == "photo":
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    message_thread_id=captions_topic,
+                    photo=file_id,
+                    caption=caption,
+                )
+            else:
+                await context.bot.send_video(
+                    chat_id=chat_id,
+                    message_thread_id=captions_topic,
+                    video=file_id,
+                    caption=caption,
+                )
+            increment_stat(chat_id, "stats_captions")
+        except TelegramError as e:
+            logger.warning(f"Failed sending to Captions topic in {chat_id}: {e}")
 
-# ================= END OF BHALU BOT CODE =================
+
+async def route_link_item(
+    context: ContextTypes.DEFAULT_TYPE,
+    grp: dict,
+    url: str,
+    full_text: str,
+    sender_is_admin: bool,
+):
+    chat_id = grp["chat_id"]
+    links_topic = grp.get("links_topic")
+    if not links_topic:
+        return
+
+    norm = normalize_url(url)
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT * FROM media_items WHERE chat_id = ? AND item_type = 'link' AND unique_key = ?",
+        (chat_id, norm),
+    )
+    existing = cur.fetchone()
+
+    if existing:
+        if sender_is_admin and existing["is_admin"] == 0:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=existing["posted_msg_id"])
+            except TelegramError:
+                pass
+        else:
+            conn.close()
+            return
+
+    try:
+        sent = await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=links_topic,
+            text=full_text,
+            disable_web_page_preview=False,
+        )
+        cur.execute(
+            """
+            INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin)
+            VALUES (?, 'link', ?, ?, ?, ?)
+            ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET
+                posted_msg_id = excluded.posted_msg_id,
+                is_admin = excluded.is_admin
+            """,
+            (chat_id, norm, links_topic, sent.message_id, 1 if sender_is_admin else 0),
+        )
+        conn.commit()
+        increment_stat(chat_id, "stats_links")
+    except TelegramError as e:
+        logger.warning(f"Failed routing link in {chat_id}: {e}")
+    finally:
+        conn.close()
+
+
+# ==================== MAIN GROUP MESSAGE HANDLER ====================
+async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if not msg or not user or user.is_bot:
+        return
+    if chat.type not in ("group", "supergroup"):
+        return
+
+    ensure_group(chat.id, chat.title or "Unnamed")
+    grp = get_group(chat.id)
+    sender_is_admin = await is_user_admin(context, chat.id, user.id)
+
+    text_content = msg.text or msg.caption or ""
+    thread_id = msg.message_thread_id
+
+    # 1. ANTI-SPAM & EXTERNAL GROUP/BOT LINK CHECK (NON-ADMINS ONLY)
+    if not sender_is_admin:
+        if has_external_group_or_bot_link(text_content):
+            try:
+                await msg.delete()
+            except TelegramError:
+                pass
+            await issue_warning(update, context, chat.id, user, is_external_link=True)
+            return
+
+        now_ts = time.time()
+        key = (chat.id, user.id)
+        timestamps = [t for t in user_timestamps.get(key, []) if now_ts - t <= FLOOD_WINDOW]
+        timestamps.append(now_ts)
+        user_timestamps[key] = timestamps
+
+        if len(timestamps) > FLOOD_LIMIT:
+            user_timestamps[key] = []
+            try:
+                await msg.delete()
+            except TelegramError:
+                pass
+            await issue_warning(update, context, chat.id, user, is_external_link=False)
+            return
+
+        if msg.text:
+            clean_txt = msg.text.strip().lower()
+            last_txt, rep_count = user_last_texts.get(key, ("", 0))
+            if clean_txt == last_txt and len(clean_txt) > 0:
+                rep_count += 1
+            else:
+                rep_count = 1
+            user_last_texts[key] = (clean_txt, rep_count)
+
+            if rep_count >= 3:
+                user_last_texts[key] = ("", 0)
+                try:
+                    await msg.delete()
+                except TelegramError:
+                    pass
+                await issue_warning(update, context, chat.id, user, is_external_link=False)
+                return
+
+    if grp.get("setup_mode") != "topics":
+        return
+
+    managed_topics = {
+        grp.get("pics_topic"),
+        grp.get("videos_topic"),
+        grp.get("long_videos_topic"),
+        grp.get("links_topic"),
+        grp.get("captions_topic"),
+    }
+    managed_topics.discard(None)
+
+    urls = extract_urls(text_content)
+
+    # 2. HANDLE PHOTOS
+    if msg.photo:
+        photo = msg.photo[-1]
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass
+
+        await route_media_item(
+            context=context,
+            grp=grp,
+            item_type="photo",
+            unique_key=photo.file_unique_id,
+            file_id=photo.file_id,
+            caption=msg.caption or "",
+            sender_is_admin=sender_is_admin,
+        )
+        if urls:
+            await route_link_item(context, grp, urls[0], text_content, sender_is_admin)
+        return
+
+    # 3. HANDLE VIDEOS
+    if msg.video:
+        video = msg.video
+        is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
+        item_type = "long_video" if is_long else "video"
+
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass
+
+        await route_media_item(
+            context=context,
+            grp=grp,
+            item_type=item_type,
+            unique_key=video.file_unique_id,
+            file_id=video.file_id,
+            caption=msg.caption or "",
+            sender_is_admin=sender_is_admin,
+        )
+        if urls:
+            await route_link_item(context, grp, urls[0], text_content, sender_is_admin)
+        return
+
+    # 4. HANDLE LINKS (TEXT MESSAGES WITH URL)
+    if urls:
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass
+        await route_link_item(context, grp, urls[0], text_content, sender_is_admin)
+        return
+
+    # 5. AUTO-SHIFT PLAIN TEXT SENT INSIDE MANAGED MEDIA/LINKS TOPICS (NO WARNING)
+    if msg.text and thread_id in managed_topics:
+        try:
+            await msg.delete()
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=f"💬 <b>{user.full_name}:</b> {msg.text}",
+                parse_mode="HTML",
+            )
+        except TelegramError as e:
+            logger.warning(f"Failed shifting text from topic to General: {e}")
+
+
+# ==================== MAIN ENTRYPOINT ====================
+def main():
+    init_db()
+
+    Thread(target=run_web, daemon=True).start()
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+
+    app.add_handler(CommandHandler("setowner", cmd_setowner))
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("groups", cmd_groups))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("lockname", cmd_lockname))
+
+    app.add_handler(CommandHandler("setpics", cmd_setpics))
+    app.add_handler(CommandHandler("setvideos", cmd_setvideos))
+    app.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
+    app.add_handler(CommandHandler("setlinks", cmd_setlinks))
+    app.add_handler(CommandHandler("setcaptions", cmd_setcaptions))
+
+    app.add_handler(CommandHandler("setstart", cmd_setstart))
+    app.add_handler(CommandHandler("setend", cmd_setend))
+    app.add_handler(CommandHandler("transfer", cmd_transfer))
+
+    app.add_handler(CallbackQueryHandler(on_setup_callback, pattern="^setup_"))
+
+    app.add_handler(
+        MessageHandler(
+            filters.StatusUpdate.NEW_CHAT_TITLE | filters.StatusUpdate.FORUM_TOPIC_EDITED,
+            on_service_events,
+        )
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND,
+            on_group_message,
+        )
+    )
+
+    logger.info("Bhalu Bot is starting...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
