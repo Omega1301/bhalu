@@ -23,11 +23,11 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
-from telegram.error import TelegramError, RetryAfter, BadRequest
+from telegram.error import TelegramError, RetryAfter
 
 # ==================== CONFIGURATION ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-OWNER_SECRET = os.getenv("OWNER_SECRET", "bhalu123")  # DM me /setowner bhalu123 bhej kar owner ban sakte ho
+OWNER_SECRET = os.getenv("OWNER_SECRET", "bhalu123")
 DB_PATH = os.getenv("DB_PATH", "bhalu_bot.db")
 
 LONG_VIDEO_SECONDS = 20 * 60  # 20 minutes
@@ -663,7 +663,6 @@ async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not grp:
         return
 
-    # 1. Group Title Lock
     if msg.new_chat_title:
         locked_title = grp.get("locked_title")
         if locked_title and msg.new_chat_title != locked_title:
@@ -672,7 +671,6 @@ async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except TelegramError as e:
                 logger.warning(f"Failed to revert group title: {e}")
 
-    # 2. Topic Name Lock
     if msg.forum_topic_edited and msg.forum_topic_edited.name:
         thread_id = msg.message_thread_id
         topic_name_map = {
@@ -787,6 +785,92 @@ async def cmd_setend(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+async def _transfer_worker(
+    context: ContextTypes.DEFAULT_TYPE,
+    grp: dict,
+    status_msg,
+    src_chat_id: int,
+    start_id: int,
+    end_id: int,
+):
+    chat_id = grp["chat_id"]
+    transferred = 0
+    skipped = 0
+    stopped_early = False
+
+    try:
+        for mid in range(start_id, end_id + 1):
+            if not active_transfers.get(chat_id, {}).get("running", False):
+                stopped_early = True
+                break
+
+            active_transfers[chat_id]["current"] = mid
+
+            try:
+                temp = await context.bot.forward_message(
+                    chat_id=chat_id,
+                    from_chat_id=src_chat_id,
+                    message_id=mid,
+                )
+                try:
+                    await temp.delete()
+                except TelegramError:
+                    pass
+
+                caption_text = temp.caption or ""
+
+                if temp.photo:
+                    photo = temp.photo[-1]
+                    await route_media_item(
+                        context=context,
+                        grp=grp,
+                        item_type="photo",
+                        unique_key=photo.file_unique_id,
+                        file_id=photo.file_id,
+                        caption=caption_text,
+                        sender_is_admin=True,
+                    )
+                    transferred += 1
+                    active_transfers[chat_id]["transferred"] = transferred
+
+                elif temp.video:
+                    video = temp.video
+                    is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
+                    item_type = "long_video" if is_long else "video"
+                    await route_media_item(
+                        context=context,
+                        grp=grp,
+                        item_type=item_type,
+                        unique_key=video.file_unique_id,
+                        file_id=video.file_id,
+                        caption=caption_text,
+                        sender_is_admin=True,
+                    )
+                    transferred += 1
+                    active_transfers[chat_id]["transferred"] = transferred
+                else:
+                    skipped += 1
+                    active_transfers[chat_id]["skipped"] = skipped
+
+                await asyncio.sleep(0.6)
+
+            except RetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except TelegramError:
+                skipped += 1
+                active_transfers[chat_id]["skipped"] = skipped
+
+        header = "🛑 <b>Transfer Stopped!</b>" if stopped_early else "✅ <b>Transfer Complete!</b>"
+        await status_msg.edit_text(
+            f"{header}\n"
+            f"📥 Sorted Media: <b>{transferred}</b>\n"
+            f"⏭ Skipped (text/deleted/duplicates): <b>{skipped}</b>",
+            parse_mode="HTML",
+        )
+    finally:
+        active_transfers.pop(chat_id, None)
+
+
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -799,7 +883,10 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if active_transfers.get(chat.id, {}).get("running"):
-        await msg.reply_text("⏳ Is group me pehle se ek transfer chal raha hai. <code>/tstatus</code> se check karein.", parse_mode="HTML")
+        await msg.reply_text(
+            "⏳ Is group me pehle se ek transfer chal raha hai. <code>/tstatus</code> se check karein.",
+            parse_mode="HTML",
+        )
         return
 
     conn = get_db()
@@ -845,84 +932,7 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
-    transferred = 0
-    skipped = 0
-    stopped_early = False
-
-    try:
-        for mid in range(start_id, end_id + 1):
-            if not active_transfers.get(chat.id, {}).get("running", False):
-                stopped_early = True
-                break
-
-            active_transfers[chat.id]["current"] = mid
-
-            try:
-                temp = await context.bot.forward_message(
-                    chat_id=chat.id,
-                    from_chat_id=src_chat_id,
-                    message_id=mid,
-                )
-                try:
-                    await temp.delete()
-                except TelegramError:
-                    pass
-
-                caption_text = temp.caption or ""
-
-                if temp.photo:
-                    photo = temp.photo[-1]
-                    await route_media_item(
-                        context=context,
-                        grp=grp,
-                        item_type="photo",
-                        unique_key=photo.file_unique_id,
-                        file_id=photo.file_id,
-                        caption=caption_text,
-                        sender_is_admin=True,
-                    )
-                    transferred += 1
-                    active_transfers[chat.id]["transferred"] = transferred
-
-                elif temp.video:
-                    video = temp.video
-                    is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
-                    item_type = "long_video" if is_long else "video"
-                    await route_media_item(
-                        context=context,
-                        grp=grp,
-                        item_type=item_type,
-                        unique_key=video.file_unique_id,
-                        file_id=video.file_id,
-                        caption=caption_text,
-                        sender_is_admin=True,
-                    )
-                    transferred += 1
-                    active_transfers[chat.id]["transferred"] = transferred
-                else:
-                    skipped += 1
-                    active_transfers[chat.id]["skipped"] = skipped
-
-                await asyncio.sleep(0.6)
-
-            except RetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
-            except BadRequest:
-                skipped += 1
-                active_transfers[chat.id]["skipped"] = skipped
-            except TelegramError:
-                skipped += 1
-                active_transfers[chat.id]["skipped"] = skipped
-
-        header = "🛑 <b>Transfer Stopped!</b>" if stopped_early else "✅ <b>Transfer Complete!</b>"
-        await status_msg.edit_text(
-            f"{header}\n"
-            f"📥 Sorted Media: <b>{transferred}</b>\n"
-            f"⏭ Skipped (text/deleted/duplicates): <b>{skipped}</b>",
-            parse_mode="HTML",
-        )
-    finally:
-        active_transfers.pop(chat.id, None)
+    asyncio.create_task(_transfer_worker(context, grp, status_msg, src_chat_id, start_id, end_id))
 
 
 async def cmd_tstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -979,7 +989,7 @@ async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def route_media_item(
     context: ContextTypes.DEFAULT_TYPE,
     grp: dict,
-    item_type: str,  # "photo" | "video" | "long_video"
+    item_type: str,
     unique_key: str,
     file_id: str,
     caption: str,
@@ -1154,22 +1164,24 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await issue_warning(update, context, chat.id, user, is_external_link=True)
             return
 
-        now_ts = time.time()
-        key = (chat.id, user.id)
-        timestamps = [t for t in user_timestamps.get(key, []) if now_ts - t <= FLOOD_WINDOW]
-        timestamps.append(now_ts)
-        user_timestamps[key] = timestamps
+        if not msg.media_group_id:
+            now_ts = time.time()
+            key = (chat.id, user.id)
+            timestamps = [t for t in user_timestamps.get(key, []) if now_ts - t <= FLOOD_WINDOW]
+            timestamps.append(now_ts)
+            user_timestamps[key] = timestamps
 
-        if len(timestamps) > FLOOD_LIMIT:
-            user_timestamps[key] = []
-            try:
-                await msg.delete()
-            except TelegramError:
-                pass
-            await issue_warning(update, context, chat.id, user, is_external_link=False)
-            return
+            if len(timestamps) > FLOOD_LIMIT:
+                user_timestamps[key] = []
+                try:
+                    await msg.delete()
+                except TelegramError:
+                    pass
+                await issue_warning(update, context, chat.id, user, is_external_link=False)
+                return
 
         if msg.text:
+            key = (chat.id, user.id)
             clean_txt = msg.text.strip().lower()
             last_txt, rep_count = user_last_texts.get(key, ("", 0))
             if clean_txt == last_txt and len(clean_txt) > 0:
