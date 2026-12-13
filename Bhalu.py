@@ -1334,20 +1334,9 @@ async def on_bot_shutdown(app: Application):
             pass
 
 
-# ==================== MAIN ENTRYPOINT ====================
-def main():
-    init_db()
-
-    Thread(target=run_web, daemon=True).start()
-    Thread(target=auto_ping_loop, daemon=True).start()
-
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(on_bot_startup)
-        .post_shutdown(on_bot_shutdown)
-        .build()
-    )
+# ==================== MAIN ENTRYPOINT (PYTHON 3.14 SAFE) ====================
+async def start_bot():
+    app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
@@ -1386,7 +1375,28 @@ def main():
     )
 
     logger.info("Bhalu Bot is starting...")
-    app.run_polling(drop_pending_updates=True)
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    await on_bot_startup(app)
+
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        pass
+    finally:
+        await on_bot_shutdown(app)
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+
+
+def main():
+    init_db()
+    Thread(target=run_web, daemon=True).start()
+    Thread(target=auto_ping_loop, daemon=True).start()
+    asyncio.run(start_bot())
 
 
 if __name__ == "__main__":
