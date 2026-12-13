@@ -4,6 +4,7 @@ import time
 import sqlite3
 import logging
 import asyncio
+import urllib.request
 from threading import Thread
 from datetime import datetime, timedelta, timezone
 from flask import Flask
@@ -29,6 +30,7 @@ from telegram.error import TelegramError, RetryAfter
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 OWNER_SECRET = os.getenv("OWNER_SECRET", "bhalu123")
 DB_PATH = os.getenv("DB_PATH", "bhalu_bot.db")
+APP_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL", "")
 
 LONG_VIDEO_SECONDS = 20 * 60  # 20 minutes
 FLOOD_LIMIT = 5               # max messages
@@ -40,7 +42,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("BhaluBot")
 
-# ==================== KEEP-ALIVE SERVER (FOR RENDER) ====================
+# ==================== KEEP-ALIVE SERVER & 5-MIN PINGER ====================
 web_app = Flask(__name__)
 
 
@@ -49,9 +51,34 @@ def home():
     return "Bhalu Bot is alive and running!"
 
 
+@web_app.route("/ping")
+def ping():
+    return "pong", 200
+
+
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     web_app.run(host="0.0.0.0", port=port)
+
+
+def auto_ping_loop():
+    """Har 5 minute (300 sec) me Render URL ko ping karta hai."""
+    time.sleep(30)
+    while True:
+        target = APP_URL.rstrip("/")
+        if not target:
+            port = os.environ.get("PORT", 10000)
+            target = f"http://127.0.0.1:{port}"
+        try:
+            req = urllib.request.Request(
+                f"{target}/ping",
+                headers={"User-Agent": "BhaluKeepAlive/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                logger.info(f"Keep-alive ping ({target}/ping): {resp.status}")
+        except Exception as e:
+            logger.warning(f"Keep-alive ping failed: {e}")
+        time.sleep(300)  # 5 minutes
 
 
 # ==================== DATABASE SETUP ====================
@@ -1280,16 +1307,47 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.warning(f"Failed shifting text from topic to General: {e}")
 
 
+# ==================== START & STOP ALERTS ====================
+async def on_bot_startup(app: Application):
+    owner_id = get_owner_id()
+    if owner_id:
+        try:
+            await app.bot.send_message(
+                chat_id=owner_id,
+                text="🟢 <b>Bhalu Bot Online!</b>\nServer start ho gaya hai.",
+                parse_mode="HTML",
+            )
+        except TelegramError:
+            pass
+
+
+async def on_bot_shutdown(app: Application):
+    owner_id = get_owner_id()
+    if owner_id:
+        try:
+            await app.bot.send_message(
+                chat_id=owner_id,
+                text="🔴 <b>Bhalu Bot Band/Restart Ho Raha Hai!</b>\nRender ne service stop ya sleep ki hai.",
+                parse_mode="HTML",
+            )
+        except TelegramError:
+            pass
+
+
 # ==================== MAIN ENTRYPOINT ====================
 def main():
     init_db()
 
     Thread(target=run_web, daemon=True).start()
+    Thread(target=auto_ping_loop, daemon=True).start()
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(on_bot_startup)
+        .post_shutdown(on_bot_shutdown)
+        .build()
+    )
 
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
@@ -1333,3 +1391,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# ==================== BHALU BOT CODE END (YAHAN KHATAM HUA) ====================
