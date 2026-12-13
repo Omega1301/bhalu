@@ -11,7 +11,7 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import telebot
-from telebot.types import InputMediaPhoto
+from telebot.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 
 # ================= CONFIG =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -79,6 +79,8 @@ def blank_group(title="Group", expiry=0):
         "flood_mutes": {},
         "auto_setup_done": False,
         "forum_enabled": False,
+        "topic_sorting_enabled": False,
+        "setup_pending": False,
     }
 
 def default_db():
@@ -86,6 +88,7 @@ def default_db():
     primary["topics"].update({"videos": 2, "pics": 48, "long_videos": 59, "links": 232})
     primary["auto_setup_done"] = True
     primary["forum_enabled"] = True
+    primary["topic_sorting_enabled"] = True
     return {"owner_id": ENV_OWNER_ID, "groups": {str(PRIMARY_GROUP_ID): primary}}
 
 def normalize_db(data):
@@ -109,6 +112,8 @@ def normalize_db(data):
         grp.setdefault("flood_mutes", {})
         grp.setdefault("auto_setup_done", False)
         grp.setdefault("forum_enabled", any(grp["topics"].values()))
+        grp.setdefault("topic_sorting_enabled", any(grp["topics"].values()))
+        grp.setdefault("setup_pending", False)
     return data
 
 def load_db():
@@ -294,30 +299,23 @@ TOPIC_NAMES = [
 ]
 
 def automatic_group_setup(chat_id, title):
+    """Register/activate group only. Never create topics automatically."""
     if str(chat_id) not in db["groups"] and len(db["groups"]) >= MAX_GROUPS:
         raise RuntimeError(f"Group limit reached ({MAX_GROUPS}).")
     grp = get_group(chat_id, title)
     chat = bot.get_chat(chat_id)
     forum = bool(getattr(chat, "is_forum", False))
     grp["forum_enabled"] = forum
-
-    created = []
-    if forum:
-        for key, name in TOPIC_NAMES:
-            if grp["topics"].get(key):
-                continue
-            topic = bot.create_forum_topic(chat_id, name)
-            grp["topics"][key] = topic.message_thread_id
-            created.append(name)
-            save_db()
-
-    # /start registers and activates the group for one year.
     grp["title"] = title or grp.get("title", "Group")
     grp["expires_at"] = max(float(grp.get("expires_at", 0) or 0),
                             time.time() + DEFAULT_NEW_GROUP_DAYS * 86400)
     grp["auto_setup_done"] = True
+    grp["setup_pending"] = forum
+    if not forum:
+        grp["topic_sorting_enabled"] = False
     save_db()
-    return forum, created
+    return forum
+
 
 @bot.message_handler(commands=["start"])
 def start_cmd(message):
@@ -326,17 +324,30 @@ def start_cmd(message):
             auto_delete(message.chat.id, message.message_id, 3)
             return
         try:
-            forum, created = automatic_group_setup(message.chat.id, message.chat.title or "Group")
+            forum = automatic_group_setup(message.chat.id, message.chat.title or "Group")
             if forum:
-                detail = "Topics created: " + (", ".join(created) if created else "already saved")
-                text = "✅ Group registered and activated.\nForum mode detected.\n" + detail
+                kb = InlineKeyboardMarkup(row_width=1)
+                kb.add(InlineKeyboardButton("Use existing topics", callback_data=f"topic_existing:{message.chat.id}"))
+                kb.add(InlineKeyboardButton("Create new topics", callback_data=f"topic_create:{message.chat.id}"))
+                kb.add(InlineKeyboardButton("Skip topic sorting", callback_data=f"topic_skip:{message.chat.id}"))
+                reply = safe_send(message.chat.id,
+                    "✅ Group registered and activated.\n\nTopic sorting setup: choose one option.\n"
+                    "• Existing topics: Bhalu will not create anything. Register each topic once using its /set command.\n"
+                    "• Create new topics: Bhalu creates them only after your confirmation.\n"
+                    "• Skip: all other bot features continue working.", reply_to_message_id=message.message_id, reply_markup=kb)
+                auto_delete(message.chat.id, message.message_id, 15)
+                if reply:
+                    auto_delete(message.chat.id, reply.message_id, 300)
             else:
-                text = ("✅ Group registered and activated.\n"
-                        "No Forum/Topics detected, so topic sorting is skipped. "
-                        "All other moderation features are active.")
-            command_reply(message, text + f"\nValidity: {DEFAULT_NEW_GROUP_DAYS} days.", 15)
+                grp = get_group(message.chat.id)
+                grp["topic_sorting_enabled"] = False
+                save_db()
+                command_reply(message,
+                    "✅ Group registered and activated.\nForum mode is OFF. Bhalu will not create topics.\n"
+                    "Enable Forum mode in group settings and send /start again if you want topic sorting.\n"
+                    "All other bot features remain active.", 15)
         except Exception as exc:
-            log.exception("Automatic group setup failed")
+            log.exception("Group setup failed")
             command_reply(message, "❌ Setup error: " + html.escape(str(exc)), 15)
         return
 
@@ -348,6 +359,55 @@ def start_cmd(message):
                   "• Forward a channel post here to get original Channel ID and Message ID\n"
                   "• In your backup group: /transfer START_ID END_ID")
         auto_delete(message.chat.id, message.message_id, 2)
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith(("topic_existing:", "topic_create:", "topic_skip:")))
+def topic_setup_callback(call):
+    try:
+        action, raw_chat_id = call.data.split(":", 1)
+        chat_id = int(raw_chat_id)
+        if call.message.chat.id != chat_id or not call.from_user or not is_admin(chat_id, call.from_user.id):
+            bot.answer_callback_query(call.id, "Only a group admin can choose this.", show_alert=True)
+            return
+        grp = get_group(chat_id)
+        if action == "topic_existing":
+            grp["topic_sorting_enabled"] = True
+            grp["setup_pending"] = False
+            save_db()
+            response = ("Existing topics selected. Bhalu will NOT create new topics.\n"
+                        "Register each existing topic by sending the matching command inside it:\n"
+                        "/setpics  /setvideos  /setlong  /setlinks  /setdocs\n"
+                        "Telegram does not provide bots an API to list all existing topics, so each topic must be registered once.")
+        elif action == "topic_create":
+            chat = bot.get_chat(chat_id)
+            if not bool(getattr(chat, "is_forum", False)):
+                response = "Forum mode is OFF. Enable it in group settings first, then send /start again."
+            else:
+                created = []
+                for key, name in TOPIC_NAMES:
+                    if grp["topics"].get(key):
+                        continue
+                    topic = bot.create_forum_topic(chat_id, name)
+                    grp["topics"][key] = topic.message_thread_id
+                    created.append(name)
+                grp["forum_enabled"] = True
+                grp["topic_sorting_enabled"] = True
+                grp["setup_pending"] = False
+                save_db()
+                response = "Created after your approval: " + (", ".join(created) if created else "All required topics were already registered.")
+        else:
+            grp["topic_sorting_enabled"] = False
+            grp["setup_pending"] = False
+            save_db()
+            response = "Topic sorting skipped. All other bot features remain active."
+        try:
+            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        bot.answer_callback_query(call.id, "Saved")
+        safe_send(chat_id, response)
+    except Exception:
+        log.exception("Topic setup callback failed")
+        bot.answer_callback_query(call.id, "Setup failed. Check bot permissions.", show_alert=True)
 
 # ================= ID TOOLS =================
 @bot.message_handler(commands=["myid"])
@@ -527,6 +587,8 @@ def set_topic_cmd(message):
     grp = get_group(message.chat.id, message.chat.title or "Group")
     grp["topics"][mapping[cmd]] = tid
     grp["forum_enabled"] = True
+    grp["topic_sorting_enabled"] = True
+    grp["setup_pending"] = False
     save_db()
     command_reply(message, f"{mapping[cmd]} topic saved: {tid}")
 
@@ -536,7 +598,8 @@ def setup_cmd(message):
         return
     grp = get_group(message.chat.id)
     lines = [f"Subscription: {'Active' if is_group_active(message.chat.id) else 'Inactive'}",
-             f"Forum mode: {'ON' if grp.get('forum_enabled') else 'OFF (topic sorting skipped)'}"]
+             f"Forum mode: {'ON' if grp.get('forum_enabled') else 'OFF (topic sorting skipped)'}",
+             f"Topic sorting: {'ON' if grp.get('topic_sorting_enabled') else 'OFF'}"]
     for key in ("pics", "videos", "long_videos", "links", "docs"):
         lines.append(f"{key}: {grp['topics'].get(key) or 'Not set / not applicable'}")
     command_reply(message, "\n".join(lines))
@@ -720,7 +783,7 @@ def flush_album(key):
     chat_id = key[0]
     grp = get_group(chat_id)
     topic_id = grp["topics"].get("pics")
-    if not topic_id or not is_group_active(chat_id):
+    if not topic_id or not is_group_active(chat_id) or not grp.get("topic_sorting_enabled", False):
         return
     unique = []
     for msg in items:
@@ -775,7 +838,7 @@ def manage_group(message):
     uid = message.from_user.id
     admin = is_admin(cid, uid)
     grp = get_group(cid, message.chat.title or "Group")
-    topics = grp["topics"]
+    topics = grp["topics"] if grp.get("topic_sorting_enabled", False) else {}
     thread_id = getattr(message, "message_thread_id", None)
     sender = message.from_user.first_name or "Member"
 
