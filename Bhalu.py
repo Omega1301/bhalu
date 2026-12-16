@@ -216,25 +216,31 @@ def init_db():
             )
         """)
 
+        # Per-admin selected groups for DM scheduler
         cur.execute("""
-            CREATE TABLE IF NOT EXISTS schedule_selected_groups (
-                chat_id INTEGER PRIMARY KEY
+            CREATE TABLE IF NOT EXISTS user_schedule_groups (
+                user_id INTEGER,
+                chat_id INTEGER,
+                PRIMARY KEY (user_id, chat_id)
             )
         """)
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS schedule_batches (
                 batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER DEFAULT 0,
                 name TEXT,
                 created_at TEXT,
                 status TEXT DEFAULT 'active'
             )
         """)
+        _add_column_if_missing(cur, "schedule_batches", "user_id INTEGER DEFAULT 0")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS schedule_items (
                 item_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 batch_id INTEGER,
+                user_id INTEGER DEFAULT 0,
                 media_type TEXT,
                 file_id TEXT,
                 file_unique_id TEXT,
@@ -243,12 +249,14 @@ def init_db():
                 created_at TEXT
             )
         """)
+        _add_column_if_missing(cur, "schedule_items", "user_id INTEGER DEFAULT 0")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS schedule_deliveries (
                 delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 batch_id INTEGER,
                 item_id INTEGER,
+                user_id INTEGER DEFAULT 0,
                 chat_id INTEGER,
                 status TEXT DEFAULT 'pending',
                 error_msg TEXT DEFAULT '',
@@ -256,6 +264,7 @@ def init_db():
                 UNIQUE(item_id, chat_id)
             )
         """)
+        _add_column_if_missing(cur, "schedule_deliveries", "user_id INTEGER DEFAULT 0")
 
 
 # ==================== HELPER FUNCTIONS ====================
@@ -368,6 +377,25 @@ async def is_user_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_i
         return False
 
 
+async def get_admin_groups_for_user(bot, user_id: int) -> list[dict]:
+    """Returns active groups where user_id is an admin/creator (or all active groups for owner)."""
+    with db_ctx() as conn:
+        all_groups = [dict(r) for r in conn.execute("SELECT * FROM groups WHERE is_active = 1 ORDER BY title ASC").fetchall()]
+
+    if is_owner(user_id):
+        return all_groups
+
+    eligible = []
+    for g in all_groups:
+        try:
+            member = await bot.get_chat_member(g["chat_id"], user_id)
+            if member.status in ("administrator", "creator"):
+                eligible.append(g)
+        except TelegramError:
+            continue
+    return eligible
+
+
 async def safe_delete(message):
     if not message:
         return
@@ -462,7 +490,6 @@ async def issue_warning(
                 text=f"{mention} bhag madarchod",
                 parse_mode="HTML",
             )
-            # Only the spam-triggering message is deleted; user's other messages stay intact
             await context.bot.ban_chat_member(chat_id=chat_id, user_id=user.id, revoke_messages=False)
     except TelegramError as e:
         logger.warning(f"Warning action error in {chat_id}: {e}")
@@ -732,12 +759,12 @@ HELP_SECTIONS = {
         "• <code>/setcount</code> — Initial historical counts (Photos, Videos, Long Videos) set karein."
     ),
     "transfer": (
-        "📦 <b>Media Transfer</b>\n\n"
+        "📦 <b>Media Transfer &amp; Scheduler</b>\n\n"
         "1. Source group me pehle media par reply karke <code>/setstart</code> bhejein.\n"
         "2. Aakhiri media par reply karke <code>/setend</code> bhejein.\n"
-        "3. Destination group me jaakar <code>/transfer</code> chalayein (bina forward tag ke topics me sort hoga).\n"
-        "• <code>/tstatus</code> — Live transfer progress dekhein.\n"
-        "• <code>/stoptransfer</code> — Chal raha transfer rokein."
+        "3. Destination group me jaakar <code>/transfer</code> chalayein.\n"
+        "• <code>/tstatus</code> — Live transfer progress | <code>/stoptransfer</code> — Transfer rokein.\n"
+        "• <b>DM Scheduler (Group Admins):</b> Bhalu ke DM me <code>/schedule</code> bhejkar apne admin groups select karein aur photos/videos/text queue karein (<code>/queue</code>, <code>/schedule_status</code>, <code>/pause</code>, <code>/resume</code>)."
     ),
     "welcome": (
         "👋 <b>Welcome &amp; Exit Messages</b>\n\n"
@@ -758,7 +785,7 @@ def build_help_keyboard():
         ],
         [
             InlineKeyboardButton("🗂️ Media Sorting", callback_data="help:sorting"),
-            InlineKeyboardButton("📦 Media Transfer", callback_data="help:transfer"),
+            InlineKeyboardButton("📦 Transfer & Schedule", callback_data="help:transfer"),
         ],
         [
             InlineKeyboardButton("👋 Welcome Message", callback_data="help:welcome"),
@@ -1018,7 +1045,7 @@ async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         f"👑 <b>Owner Set Ho Gaya!</b>\nTumhari ID: <code>{uid}</code>\n"
-        f"Ab saare groups ke updates, <code>/groups</code> stats, aur <code>/schedule</code> controls tumhare paas hain.",
+        f"Ab saare groups ke updates aur <code>/groups</code> stats tumhare paas hain.",
         parse_mode="HTML",
     )
 
@@ -1031,7 +1058,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "🐻 <b>Bhalu Bot Active!</b>\n\n"
             "Mujhe kisi bhi Forum Group me Admin bana kar add karo aur wahan <code>/start</code> chalao.\n"
-            "Commands dekhne ke liye <code>/help</code> bhejein.",
+            "Group Admins DM me <code>/schedule</code> bhejkar apne groups ke liye media schedule kar sakte hain.\n"
+            "Saari commands ke liye <code>/help</code> bhejein.",
             parse_mode="HTML",
         )
         return
@@ -1802,25 +1830,22 @@ async def route_link_item(
         logger.warning(f"Failed routing link in {chat_id}: {e}")
 
 
-# ==================== BULK MEDIA SCHEDULER & QUEUE SYSTEM ====================
-def _get_selected_group_ids() -> list:
+# ==================== BULK MEDIA SCHEDULER (GROUP ADMINS IN BHALU DM ONLY) ====================
+def _get_selected_group_ids_for_user(user_id: int) -> list:
     with db_ctx() as conn:
         rows = conn.execute("""
-            SELECT s.chat_id FROM schedule_selected_groups s
+            SELECT s.chat_id FROM user_schedule_groups s
             JOIN groups g ON s.chat_id = g.chat_id
-            WHERE g.is_active = 1
+            WHERE s.user_id = ? AND g.is_active = 1
             ORDER BY g.title ASC
-        """).fetchall()
+        """, (user_id,)).fetchall()
         return [r["chat_id"] for r in rows]
 
 
-def _build_schedule_keyboard() -> InlineKeyboardMarkup:
-    with db_ctx() as conn:
-        all_groups = conn.execute("SELECT chat_id, title FROM groups WHERE is_active = 1 ORDER BY title ASC").fetchall()
-        selected = {r["chat_id"] for r in conn.execute("SELECT chat_id FROM schedule_selected_groups").fetchall()}
-
+def _build_schedule_keyboard(user_id: int, eligible_groups: list[dict]) -> InlineKeyboardMarkup:
+    selected = set(_get_selected_group_ids_for_user(user_id))
     rows = []
-    for g in all_groups:
+    for g in eligible_groups:
         cid = g["chat_id"]
         mark = "✅" if cid in selected else "⬜"
         title = (g["title"] or str(cid))[:28]
@@ -1837,19 +1862,45 @@ def _build_schedule_keyboard() -> InlineKeyboardMarkup:
 
 
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    chat = update.effective_chat
+    user = update.effective_user
+
+    # Strictly DM only
+    if chat.type != "private":
+        try:
+            await update.effective_message.reply_text("⚠️ <code>/schedule</code> sirf Bhalu ke personal DM me use karein.", parse_mode="HTML")
+        except TelegramError:
+            pass
         return
 
-    selected_count = len(_get_selected_group_ids())
-    paused = get_config("scheduler_paused", "0") == "1"
+    eligible_groups = await get_admin_groups_for_user(context.bot, user.id)
+    if not eligible_groups:
+        await update.message.reply_text(
+            "❌ <b>Access Denied!</b>\n"
+            "<code>/schedule</code> sirf Group Admins use kar sakte hain.\n"
+            "Pehle kisi group me Bhalu ko add karke <code>/start</code> chalayein aur confirm karein ki aap us group ke Admin hain.",
+            parse_mode="HTML",
+        )
+        return
+
+    # Clean up selections for groups where user is no longer admin
+    eligible_ids = {g["chat_id"] for g in eligible_groups}
+    with db_ctx() as conn:
+        for cid in _get_selected_group_ids_for_user(user.id):
+            if cid not in eligible_ids:
+                conn.execute("DELETE FROM user_schedule_groups WHERE user_id = ? AND chat_id = ?", (user.id, cid))
+
+    selected_count = len(_get_selected_group_ids_for_user(user.id))
+    paused = get_config(f"scheduler_paused_{user.id}", "0") == "1"
     state_label = "⏸️ Paused" if paused else "▶️ Active (Every 15 min)"
 
     await update.message.reply_text(
-        f"🗓️ <b>Media Scheduler Setup</b>\n\n"
+        f"🗓️ <b>Media Scheduler Setup (DM)</b>\n\n"
         f"• <b>Engine Status:</b> {state_label}\n"
+        f"• <b>Your Admin Groups:</b> {len(eligible_groups)}\n"
         f"• <b>Selected Groups:</b> {selected_count}\n\n"
-        f"Neeche se target groups select/deselect karein, phir <b>New Batch</b> dabakar DM me photos, videos, ya text bhejein:",
-        reply_markup=_build_schedule_keyboard(),
+        f"Neeche se apne admin groups select/deselect karein, phir <b>New Batch</b> dabakar is DM me photos, videos, ya text bhejein:",
+        reply_markup=_build_schedule_keyboard(user.id, eligible_groups),
         parse_mode="HTML",
     )
 
@@ -1857,35 +1908,51 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = query.from_user
-    if not is_owner(user.id):
-        await query.answer("Owner only!", show_alert=True)
+
+    if query.message.chat.type != "private":
+        await query.answer("DM only!", show_alert=True)
         return
 
+    eligible_groups = await get_admin_groups_for_user(context.bot, user.id)
+    if not eligible_groups:
+        await query.answer("Sirf Group Admins use kar sakte hain!", show_alert=True)
+        return
+
+    eligible_ids = {g["chat_id"] for g in eligible_groups}
     parts = query.data.split(":")
     action = parts[1]
 
     if action == "toggle" and len(parts) == 3:
-        await query.answer()
         cid = int(parts[2])
+        if cid not in eligible_ids:
+            await query.answer("Aap is group ke admin nahi hain!", show_alert=True)
+            return
+        await query.answer()
         with db_ctx() as conn:
-            if conn.execute("SELECT 1 FROM schedule_selected_groups WHERE chat_id = ?", (cid,)).fetchone():
-                conn.execute("DELETE FROM schedule_selected_groups WHERE chat_id = ?", (cid,))
+            if conn.execute(
+                "SELECT 1 FROM user_schedule_groups WHERE user_id = ? AND chat_id = ?", (user.id, cid)
+            ).fetchone():
+                conn.execute("DELETE FROM user_schedule_groups WHERE user_id = ? AND chat_id = ?", (user.id, cid))
             else:
-                conn.execute("INSERT OR IGNORE INTO schedule_selected_groups (chat_id) VALUES (?)", (cid,))
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_schedule_groups (user_id, chat_id) VALUES (?, ?)", (user.id, cid)
+                )
 
     elif action == "all":
         await query.answer()
         with db_ctx() as conn:
-            for r in conn.execute("SELECT chat_id FROM groups WHERE is_active = 1").fetchall():
-                conn.execute("INSERT OR IGNORE INTO schedule_selected_groups (chat_id) VALUES (?)", (r["chat_id"],))
+            for cid in eligible_ids:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_schedule_groups (user_id, chat_id) VALUES (?, ?)", (user.id, cid)
+                )
 
     elif action == "none":
         await query.answer()
         with db_ctx() as conn:
-            conn.execute("DELETE FROM schedule_selected_groups")
+            conn.execute("DELETE FROM user_schedule_groups WHERE user_id = ?", (user.id,))
 
     elif action == "newbatch":
-        selected_ids = _get_selected_group_ids()
+        selected_ids = [cid for cid in _get_selected_group_ids_for_user(user.id) if cid in eligible_ids]
         if not selected_ids:
             await query.answer("Pehle kam se kam 1 group select karein!", show_alert=True)
             return
@@ -1893,8 +1960,8 @@ async def on_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         with db_ctx() as conn:
             cur = conn.execute(
-                "INSERT INTO schedule_batches (name, created_at, status) VALUES (?, ?, 'active')",
-                (f"Batch {now_str}", now_str),
+                "INSERT INTO schedule_batches (user_id, name, created_at, status) VALUES (?, ?, ?, 'active')",
+                (user.id, f"Batch {now_str}", now_str),
             )
             batch_id = cur.lastrowid
 
@@ -1910,20 +1977,20 @@ async def on_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     try:
-        await query.edit_message_reply_markup(reply_markup=_build_schedule_keyboard())
+        await query.edit_message_reply_markup(reply_markup=_build_schedule_keyboard(user.id, eligible_groups))
     except TelegramError:
         pass
 
 
 def _enqueue_dm_item(
     user_id: int,
+    selected_ids: list[int],
     media_type: str,
     file_id: str = "",
     file_unique_id: str = "",
     caption: str = "",
     text_content: str = "",
 ) -> tuple[int, int]:
-    selected_ids = _get_selected_group_ids()
     if not selected_ids:
         return 0, 0
 
@@ -1932,8 +1999,8 @@ def _enqueue_dm_item(
         draft = dm_draft_queues.get(user_id)
         if not draft:
             cur = conn.execute(
-                "INSERT INTO schedule_batches (name, created_at, status) VALUES (?, ?, 'active')",
-                (f"Batch {now_str}", now_str),
+                "INSERT INTO schedule_batches (user_id, name, created_at, status) VALUES (?, ?, ?, 'active')",
+                (user_id, f"Batch {now_str}", now_str),
             )
             batch_id = cur.lastrowid
             dm_draft_queues[user_id] = {"batch_id": batch_id, "count": 0}
@@ -1942,43 +2009,53 @@ def _enqueue_dm_item(
 
         cur = conn.execute(
             """
-            INSERT INTO schedule_items (batch_id, media_type, file_id, file_unique_id, caption, text_content, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO schedule_items (batch_id, user_id, media_type, file_id, file_unique_id, caption, text_content, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (batch_id, media_type, file_id, file_unique_id, caption, text_content, now_str),
+            (batch_id, user_id, media_type, file_id, file_unique_id, caption, text_content, now_str),
         )
         item_id = cur.lastrowid
 
         for cid in selected_ids:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO schedule_deliveries (batch_id, item_id, chat_id, status, updated_at)
-                VALUES (?, ?, ?, 'pending', ?)
+                INSERT OR IGNORE INTO schedule_deliveries (batch_id, item_id, user_id, chat_id, status, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
                 """,
-                (batch_id, item_id, cid, now_str),
+                (batch_id, item_id, user_id, cid, now_str),
             )
 
     dm_draft_queues[user_id]["count"] += 1
     return batch_id, dm_draft_queues[user_id]["count"]
 
 
+async def _check_dm_admin_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if update.effective_chat.type != "private":
+        return False
+    eligible = await get_admin_groups_for_user(context.bot, update.effective_user.id)
+    return bool(eligible)
+
+
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
-    set_config("scheduler_paused", "1")
-    await update.message.reply_text("⏸️ <b>Scheduler Paused!</b>\nQueue safe hai; resume karne ke liye <code>/resume</code> bhejein.", parse_mode="HTML")
+    uid = update.effective_user.id
+    set_config(f"scheduler_paused_{uid}", "1")
+    await update.message.reply_text("⏸️ <b>Aapka Scheduler Paused!</b>\nQueue safe hai; resume karne ke liye <code>/resume</code> bhejein.", parse_mode="HTML")
 
 
 async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
-    set_config("scheduler_paused", "0")
-    await update.message.reply_text("▶️ <b>Scheduler Resumed!</b>\nPending queue har 15 minute me deliver hogi.", parse_mode="HTML")
+    uid = update.effective_user.id
+    set_config(f"scheduler_paused_{uid}", "0")
+    await update.message.reply_text("▶️ <b>Aapka Scheduler Resumed!</b>\nPending queue har 15 minute me deliver hogi.", parse_mode="HTML")
 
 
 async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
+    uid = update.effective_user.id
 
     with db_ctx() as conn:
         rows = conn.execute("""
@@ -1990,16 +2067,17 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
             FROM schedule_batches b
             LEFT JOIN schedule_items i ON b.batch_id = i.batch_id
             LEFT JOIN schedule_deliveries d ON b.batch_id = d.batch_id
+            WHERE b.user_id = ?
             GROUP BY b.batch_id
             ORDER BY b.batch_id DESC
             LIMIT 15
-        """).fetchall()
+        """, (uid,)).fetchall()
 
     if not rows:
-        await update.message.reply_text("📭 Queue abhi khaali hai.")
+        await update.message.reply_text("📭 Aapki queue abhi khaali hai.")
         return
 
-    lines = ["📋 <b>Scheduler Batches &amp; Queue:</b>\n"]
+    lines = ["📋 <b>Your Scheduler Batches &amp; Queue:</b>\n"]
     for r in rows:
         lines.append(
             f"• <b>Batch #{r['batch_id']}</b> ({esc(r['name'])})\n"
@@ -2010,8 +2088,9 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
+    uid = update.effective_user.id
 
     with db_ctx() as conn:
         rows = conn.execute("""
@@ -2019,10 +2098,10 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
             FROM schedule_deliveries d
             LEFT JOIN groups g ON d.chat_id = g.chat_id
             LEFT JOIN schedule_items i ON d.item_id = i.item_id
-            WHERE d.status = 'pending'
+            WHERE d.status = 'pending' AND d.user_id = ?
             ORDER BY d.item_id ASC, d.delivery_id ASC
             LIMIT 20
-        """).fetchall()
+        """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("✅ Koi pending scheduled delivery nahi bachi hai.")
@@ -2037,8 +2116,9 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_schedule_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
+    uid = update.effective_user.id
 
     with db_ctx() as conn:
         stats = conn.execute("""
@@ -2047,9 +2127,10 @@ async def cmd_schedule_status(update: Update, context: ContextTypes.DEFAULT_TYPE
                 SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt,
                 SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt
             FROM schedule_deliveries
-        """).fetchone()
+            WHERE user_id = ?
+        """, (uid,)).fetchone()
 
-    paused = get_config("scheduler_paused", "0") == "1"
+    paused = get_config(f"scheduler_paused_{uid}", "0") == "1"
     last_run = int(get_config("scheduler_last_run", "0") or "0")
     pending = stats["pending_cnt"] or 0
     sent = stats["sent_cnt"] or 0
@@ -2070,7 +2151,7 @@ async def cmd_schedule_status(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"📊 <b>Scheduler Live Status</b>\n\n"
         f"• <b>State:</b> {'Paused' if paused else 'Running'}\n"
         f"• <b>Next Delivery:</b> {next_info}\n"
-        f"• <b>Selected Groups:</b> {len(_get_selected_group_ids())}\n\n"
+        f"• <b>Selected Groups:</b> {len(_get_selected_group_ids_for_user(uid))}\n\n"
         f"⏳ <b>Pending Deliveries:</b> {pending}\n"
         f"✅ <b>Delivered:</b> {sent}\n"
         f"⚠️ <b>Skipped (Failed):</b> {skipped}",
@@ -2079,23 +2160,25 @@ async def cmd_schedule_status(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def cmd_cancelqueue(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
+    uid = update.effective_user.id
 
     with db_ctx() as conn:
-        cur = conn.execute("DELETE FROM schedule_deliveries WHERE status = 'pending'")
+        cur = conn.execute("DELETE FROM schedule_deliveries WHERE status = 'pending' AND user_id = ?", (uid,))
         deleted = cur.rowcount
 
-    dm_draft_queues.pop(update.effective_user.id, None)
+    dm_draft_queues.pop(uid, None)
     await update.message.reply_text(
-        f"🗑️ <b>Pending Queue Cleared!</b>\n{deleted} pending deliveries cancel kar di gayi hain.",
+        f"🗑️ <b>Pending Queue Cleared!</b>\nAapki {deleted} pending deliveries cancel kar di gayi hain.",
         parse_mode="HTML",
     )
 
 
 async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
+    uid = update.effective_user.id
 
     with db_ctx() as conn:
         rows = conn.execute("""
@@ -2103,10 +2186,10 @@ async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
             FROM schedule_deliveries d
             LEFT JOIN groups g ON d.chat_id = g.chat_id
             LEFT JOIN schedule_items i ON d.item_id = i.item_id
-            WHERE d.status = 'skipped'
+            WHERE d.status = 'skipped' AND d.user_id = ?
             ORDER BY d.delivery_id DESC
             LIMIT 25
-        """).fetchall()
+        """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("✅ Koi skipped/failed delivery nahi hai!")
@@ -2123,12 +2206,14 @@ async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_restartskipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_owner(update.effective_user.id):
+    if not await _check_dm_admin_access(update, context):
         return
+    uid = update.effective_user.id
 
     with db_ctx() as conn:
         cur = conn.execute(
-            "UPDATE schedule_deliveries SET status = 'pending', error_msg = '' WHERE status = 'skipped'"
+            "UPDATE schedule_deliveries SET status = 'pending', error_msg = '' WHERE status = 'skipped' AND user_id = ?",
+            (uid,),
         )
         count = cur.rowcount
 
@@ -2141,9 +2226,19 @@ async def cmd_restartskipped(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def _deliver_single_scheduled_item(app: Application, delivery: dict) -> tuple[bool, str]:
     chat_id = delivery["chat_id"]
+    sender_uid = delivery.get("user_id") or 0
     grp = get_group(chat_id)
     if not grp or grp.get("is_active") == 0:
         return False, "Group inactive or bot removed"
+
+    # Verify sender is still admin of target group (or owner)
+    if sender_uid and not is_owner(sender_uid):
+        try:
+            member = await app.bot.get_chat_member(chat_id, sender_uid)
+            if member.status not in ("administrator", "creator"):
+                return False, "Sender is no longer group admin"
+        except TelegramError as e:
+            return False, f"Admin check failed: {e}"
 
     mtype = delivery["media_type"]
     caption = delivery["caption"] or ""
@@ -2190,41 +2285,46 @@ async def scheduler_background_loop(app: Application):
     await asyncio.sleep(15)
     while True:
         try:
-            if get_config("scheduler_paused", "0") != "1":
-                now_ts = int(time.time())
-                last_run = int(get_config("scheduler_last_run", "0") or "0")
+            now_ts = int(time.time())
+            last_run = int(get_config("scheduler_last_run", "0") or "0")
 
-                if now_ts - last_run >= SCHEDULER_INTERVAL_SEC:
+            if now_ts - last_run >= SCHEDULER_INTERVAL_SEC:
+                with db_ctx() as conn:
+                    pending_rows = conn.execute("""
+                        SELECT d.delivery_id, d.batch_id, d.item_id, d.user_id, d.chat_id,
+                               i.media_type, i.file_id, i.file_unique_id, i.caption, i.text_content
+                        FROM schedule_deliveries d
+                        JOIN schedule_items i ON d.item_id = i.item_id
+                        WHERE d.status = 'pending'
+                        ORDER BY d.item_id ASC, d.delivery_id ASC
+                        LIMIT 25
+                    """).fetchall()
+
+                chosen = None
+                for r in pending_rows:
+                    uid = r["user_id"] or 0
+                    if get_config(f"scheduler_paused_{uid}", "0") != "1":
+                        chosen = dict(r)
+                        break
+
+                if chosen:
+                    success, err = await _deliver_single_scheduled_item(app, chosen)
+                    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    new_status = "sent" if success else "skipped"
+
                     with db_ctx() as conn:
-                        row = conn.execute("""
-                            SELECT d.delivery_id, d.batch_id, d.item_id, d.chat_id,
-                                   i.media_type, i.file_id, i.file_unique_id, i.caption, i.text_content
-                            FROM schedule_deliveries d
-                            JOIN schedule_items i ON d.item_id = i.item_id
-                            WHERE d.status = 'pending'
-                            ORDER BY d.item_id ASC, d.delivery_id ASC
-                            LIMIT 1
-                        """).fetchone()
+                        conn.execute(
+                            """
+                            UPDATE schedule_deliveries
+                            SET status = ?, error_msg = ?, updated_at = ?
+                            WHERE delivery_id = ?
+                            """,
+                            (new_status, err, now_str, chosen["delivery_id"]),
+                        )
 
-                    if row:
-                        delivery = dict(row)
-                        success, err = await _deliver_single_scheduled_item(app, delivery)
-                        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                        new_status = "sent" if success else "skipped"
-
-                        with db_ctx() as conn:
-                            conn.execute(
-                                """
-                                UPDATE schedule_deliveries
-                                SET status = ?, error_msg = ?, updated_at = ?
-                                WHERE delivery_id = ?
-                                """,
-                                (new_status, err, now_str, delivery["delivery_id"]),
-                            )
-
-                        set_config("scheduler_last_run", str(int(time.time())))
-                        if not success:
-                            logger.warning(f"Scheduled delivery #{delivery['delivery_id']} skipped: {err}")
+                    set_config("scheduler_last_run", str(int(time.time())))
+                    if not success:
+                        logger.warning(f"Scheduled delivery #{chosen['delivery_id']} skipped: {err}")
         except Exception as e:
             logger.warning(f"Scheduler loop error: {e}")
 
@@ -2438,16 +2538,22 @@ async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAU
 
 
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles Owner DM media/text queueing for the scheduler."""
+    """Handles Group Admin DM media/text queueing for the scheduler."""
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or user.is_bot or not is_owner(user.id):
+    if not msg or not user or user.is_bot:
         return
 
-    selected = _get_selected_group_ids()
+    eligible_groups = await get_admin_groups_for_user(context.bot, user.id)
+    if not eligible_groups:
+        return
+
+    eligible_ids = {g["chat_id"] for g in eligible_groups}
+    selected = [cid for cid in _get_selected_group_ids_for_user(user.id) if cid in eligible_ids]
+
     if not selected:
         await msg.reply_text(
-            "⚠️ Koi group selected nahi hai. Pehle <code>/schedule</code> bhejkar target groups select karein.",
+            "⚠️ Koi group selected nahi hai. Pehle <code>/schedule</code> bhejkar apne admin groups select karein.",
             parse_mode="HTML",
         )
         return
@@ -2459,6 +2565,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         photo = msg.photo[-1]
         batch_id, count = _enqueue_dm_item(
             user_id=user.id,
+            selected_ids=selected,
             media_type="photo",
             file_id=photo.file_id,
             file_unique_id=photo.file_unique_id,
@@ -2470,6 +2577,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         mtype = "long_video" if is_long else "video"
         batch_id, count = _enqueue_dm_item(
             user_id=user.id,
+            selected_ids=selected,
             media_type=mtype,
             file_id=video.file_id,
             file_unique_id=video.file_unique_id,
@@ -2478,6 +2586,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     elif msg.text:
         batch_id, count = _enqueue_dm_item(
             user_id=user.id,
+            selected_ids=selected,
             media_type="text",
             text_content=msg.text,
         )
@@ -2764,7 +2873,7 @@ async def start_bot():
     app.add_handler(CommandHandler("tstatus", cmd_tstatus))
     app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
 
-    # Scheduler & DB Backup Commands (Owner DM)
+    # Scheduler Commands (Group Admins in Bhalu DM) & DB Backup Commands (Owner DM)
     app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
@@ -2804,7 +2913,7 @@ async def start_bot():
         )
     )
 
-    # Group Messages & Owner DM Scheduler Queue Input
+    # Group Messages & Group Admin DM Scheduler Queue Input
     app.add_handler(
         MessageHandler(
             filters.ChatType.GROUPS & ~filters.COMMAND,
