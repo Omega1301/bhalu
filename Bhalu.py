@@ -883,7 +883,7 @@ HELP_SECTIONS = {
     ),
     "moderation": (
         "🛡️ <b>Moderation &amp; Rules</b>\n\n"
-        "• Non-admin members agar koi <code>/</code> command bhejenge toh delete hogi aur warning milegi.\n"
+        "• Non-admin members aur non-admin bots agar koi <code>/</code> command bhejenge toh delete hogi aur warning milegi.\n"
         "• Non-admin ka koi bhi link delete hokar Group Owner ke DM me jayega.\n"
         "• External Telegram links &amp; repeated messages par auto mute/ban lagta hai.\n"
         "• <code>/setrules &lt;rules&gt;</code> — Join request &amp; direct join ke liye Rule Book set karein."
@@ -2550,7 +2550,7 @@ async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAU
     chat = update.effective_chat
     user = update.effective_user
 
-    if not msg or not user or user.is_bot:
+    if not msg or not user or user.id == context.bot.id:
         return
     if chat.type not in ("group", "supergroup"):
         return
@@ -2631,7 +2631,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
 
-    if not msg or not user or user.is_bot or chat.type not in ("group", "supergroup"):
+    if not msg or not user or user.id == context.bot.id or chat.type not in ("group", "supergroup"):
         return
 
     ensure_group(chat.id, chat.title or "Unnamed")
@@ -2684,13 +2684,16 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
             return
 
-    # 1. ANTI-SPAM, LINKS & REPEATED MESSAGE CHECK (NON-ADMINS ONLY)
+    # 1. ANTI-SPAM, LINKS & REPEATED MESSAGE CHECK (NON-ADMINS & NON-ADMIN BOTS)
     if not sender_is_admin:
         # 1a. Any Link from Non-Admin -> delete + DM to Group Owner (+ warning ladder if external TG/bot link)
-        if urls or has_external_group_or_bot_link(text_content):
+        entities = (msg.entities or []) + (msg.caption_entities or [])
+        has_entity_link = any(e.type in ("url", "text_link") for e in entities)
+        if urls or has_entity_link or has_external_group_or_bot_link(text_content):
             await safe_delete(msg)
             await notify_group_owner(
                 context,
+                chat.id,
                 f"🔗 <b>Link Blocked in Group!</b>\n"
                 f"📌 <b>Group:</b> {esc(chat.title)}\n"
                 f"👤 <b>User:</b> {user.mention_html()} (@{esc(user.username or 'no_username')}, ID: <code>{user.id}</code>)\n"
