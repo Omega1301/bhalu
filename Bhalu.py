@@ -2,6 +2,7 @@ import os
 import re
 import html
 import time
+import random
 import shutil
 import sqlite3
 import logging
@@ -45,6 +46,24 @@ SCHEDULER_INTERVAL_SEC = 15 * 60    # 15 minutes
 AUTO_STATS_INTERVAL_SEC = 6 * 3600  # 6 hours
 AUTO_BACKUP_INTERVAL_SEC = 6 * 3600 # 6 hours
 MAX_RETRY_AFTER = 3600
+
+DEFAULT_RULES_TEXT = (
+    "📜 𝐕𝐈𝐁𝐄 𝐂𝐇𝐄𝐂𝐊 — 𝐆𝐑𝐎𝐔𝐏 𝐑𝐔𝐋𝐄𝐒 ⚡\n\n"
+    "🚫 No spam / same msg repeat (no yapping)\n"
+    "🔗 No promo / external links\n"
+    "🤖 No random / commands\n"
+    "🙅‍♂️ No special request\n"
+    "🎬 Add videos\n"
+    "🤝 Be chill, respect everyone & listen to admins"
+)
+
+WELCOME_MESSAGES = [
+    "🔥 SWAGAT H {user} {group} ME! ⚡",
+    "🎉 AA GAYA {user}! {group} ME SWAGAT H! 🥂",
+    "🚀 ENTRY MAAR DI {user} NE! SWAGAT H {group} ME! 😎",
+    "👑 WELCOME {user}! MAJA KARO {group} ME! 💥",
+    "⚡ SWAGAT H {user}! MOJ LO {group} ME! 🎯",
+]
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -153,7 +172,6 @@ def init_db():
             )
         """)
 
-        # Backward-compatible migration for existing DBs
         _add_column_if_missing(cur, "groups", "is_active INTEGER DEFAULT 1")
         _add_column_if_missing(cur, "groups", "rules_text TEXT DEFAULT ''")
         _add_column_if_missing(cur, "groups", "welcome_text TEXT DEFAULT ''")
@@ -216,7 +234,6 @@ def init_db():
             )
         """)
 
-        # Per-admin selected groups for DM scheduler
         cur.execute("""
             CREATE TABLE IF NOT EXISTS user_schedule_groups (
                 user_id INTEGER,
@@ -280,7 +297,7 @@ EXTERNAL_TG_REGEX = re.compile(
 # Runtime trackers
 user_timestamps = {}      # (chat_id, user_id) -> [timestamps]
 user_last_texts = {}      # (chat_id, user_id) -> (last_text, repeat_count)
-active_transfers = {}     # chat_id -> {"running": bool, "current": int, "start": int, "end": int, "transferred": int, "skipped": int}
+active_transfers = {}     # chat_id -> {...}
 awaiting_input = {}       # (chat_id, user_id) -> {"mode": str, ...}
 dm_draft_queues = {}      # user_id -> {"batch_id": int, "count": int}
 
@@ -378,7 +395,6 @@ async def is_user_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_i
 
 
 async def get_admin_groups_for_user(bot, user_id: int) -> list[dict]:
-    """Returns active groups where user_id is an admin/creator (or all active groups for owner)."""
     with db_ctx() as conn:
         all_groups = [dict(r) for r in conn.execute("SELECT * FROM groups WHERE is_active = 1 ORDER BY title ASC").fetchall()]
 
@@ -405,6 +421,15 @@ async def safe_delete(message):
         pass
 
 
+async def auto_delete_later(bot, chat_id: int, message_id: int, delay: int = 900):
+    """Message ko 15 minute (900 sec) baad group se delete karta hai."""
+    await asyncio.sleep(delay)
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except TelegramError:
+        pass
+
+
 async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str):
     owner_id = get_owner_id()
     if not owner_id:
@@ -415,11 +440,28 @@ async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str):
         logger.warning(f"Owner notification failed: {e}")
 
 
-def normalize_url(url: str) -> str:
-    url = url.strip().rstrip(".,!?)")
-    url = re.sub(r"^https?://", "", url, flags=re.IGNORECASE)
-    url = re.sub(r"^www\.", "", url, flags=re.IGNORECASE)
-    return url.lower()
+async def notify_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str):
+    """Us specific group ke Creator/Owner ko DM bhejta hai (fallback: bot owner)."""
+    target_id = 0
+    try:
+        admins = await context.bot.get_chat_administrators(chat_id)
+        for admin in admins:
+            if admin.status == "creator":
+                target_id = admin.user.id
+                break
+    except TelegramError as e:
+        logger.warning(f"Failed fetching group creator for {chat_id}: {e}")
+
+    if not target_id:
+        target_id = get_owner_id()
+
+    if not target_id:
+        return
+
+    try:
+        await context.bot.send_message(chat_id=target_id, text=text, parse_mode="HTML")
+    except TelegramError as e:
+        logger.warning(f"Group owner DM failed (chat_id={chat_id}, owner_id={target_id}): {e}")
 
 
 def extract_urls(text: str):
@@ -432,6 +474,21 @@ def has_external_group_or_bot_link(text: str) -> bool:
     if not text:
         return False
     return bool(EXTERNAL_TG_REGEX.search(text))
+
+
+def get_full_permissions() -> ChatPermissions:
+    return ChatPermissions(
+        can_send_messages=True,
+        can_send_audios=True,
+        can_send_documents=True,
+        can_send_photos=True,
+        can_send_videos=True,
+        can_send_video_notes=True,
+        can_send_voice_notes=True,
+        can_send_polls=True,
+        can_send_other_messages=True,
+        can_add_web_page_previews=True,
+    )
 
 
 # ==================== WARNING & PUNISHMENT SYSTEM ====================
@@ -462,10 +519,14 @@ async def issue_warning(
 
     try:
         if new_count == 1:
+            if is_external_link:
+                text = f"⚠️🚨 {mention} <b>LINK MT DAAL LALA NHI TO GAND TOD DI JAYEGI — 1ST WARNING!</b> 🚨⚠️"
+            else:
+                text = f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI — 1ST WARNING!</b> 🚨⚠️"
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
-                text=f"{mention} sudhr ja",
+                text=text,
                 parse_mode="HTML",
             )
         elif new_count == 2:
@@ -477,25 +538,31 @@ async def issue_warning(
                     permissions=ChatPermissions(can_send_messages=False),
                     until_date=until,
                 )
+                text = f"⚠️🚨 {mention} <b>TERE GAND JLDI HI MAREGI — 1 DIN KE LIYE MUTE!</b> 🚨⚠️"
+            else:
+                text = f"⚠️🚨 {mention} <b>TERE GAND JLDI HI MAREGI!</b> 🚨⚠️"
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
-                text=f"{mention} BKL maan ja",
+                text=text,
                 parse_mode="HTML",
             )
         else:
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
-                text=f"{mention} bhag madarchod",
+                text=f"🚫🔥 {mention} <b>KI GAND PR LAAT MAAR DI GAI H!</b> 🔥🚫",
                 parse_mode="HTML",
             )
-            await context.bot.ban_chat_member(chat_id=chat_id, user_id=user.id, revoke_messages=False)
+            try:
+                await context.bot.ban_chat_member(chat_id=chat_id, user_id=user.id, revoke_messages=False)
+            except TelegramError as ban_err:
+                logger.error(f"BAN FAILED in chat {chat_id} for user {user.id}: {ban_err}")
     except TelegramError as e:
         logger.warning(f"Warning action error in {chat_id}: {e}")
 
 
-# ==================== BOT & MEMBER UPDATES (WELCOME / EXIT / TELEMETRY) ====================
+# ==================== BOT & MEMBER UPDATES (WELCOME / EXIT / 15-MIN AUTO-DELETE) ====================
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     result = update.my_chat_member
     if not result:
@@ -538,7 +605,7 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles Welcome & Exit messages cleanly via ChatMember updates."""
+    """Handles Random Welcome, Rule Book on Direct Join, Exit/Kick, Auto-Ban on Leave & 15-min Auto-Delete."""
     result = update.chat_member
     if not result:
         return
@@ -566,6 +633,7 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
     group_name = esc(chat.title or "Group")
 
     if not was_member and is_member:
+        # 1. Random Welcome Message (Auto-delete after 15 min)
         custom_welcome = (grp.get("welcome_text") or "").strip()
         if custom_welcome:
             text = (
@@ -575,31 +643,77 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
                 .replace("{group}", group_name)
             )
         else:
-            text = (
-                f"👋 Welcome {mention} to <b>{group_name}</b>!\n"
-                f"Group ke rules follow karein aur enjoy karein."
-            )
+            template = random.choice(WELCOME_MESSAGES)
+            text = template.format(user=mention, group=f"<b>{group_name}</b>")
+
         try:
-            await context.bot.send_message(chat_id=chat.id, text=text, parse_mode="HTML")
+            sent_w = await context.bot.send_message(chat_id=chat.id, text=text, parse_mode="HTML")
+            asyncio.create_task(auto_delete_later(context.bot, chat.id, sent_w.message_id, 900))
         except TelegramError as e:
             logger.warning(f"Welcome send failed in {chat.id}: {e}")
 
+        # 2. Direct Join Rule Book + Mute until I Accept (Auto-delete after 15 min)
+        if new_st == "member":
+            rules = (grp.get("rules_text") or "").strip() or DEFAULT_RULES_TEXT
+            try:
+                await context.bot.restrict_chat_member(
+                    chat_id=chat.id,
+                    user_id=member.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                )
+            except TelegramError as e:
+                logger.warning(f"Direct join mute failed for {member.id} in {chat.id}: {e}")
+
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ I Accept", callback_data=f"rulesaccept:{chat.id}:{member.id}")]
+            ])
+            try:
+                sent_r = await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=(
+                        f"{mention}\n\n"
+                        f"{esc(rules)}\n\n"
+                        f"👇 <b>Chat karne ke liye neeche I Accept par click karein!</b>"
+                    ),
+                    reply_markup=keyboard,
+                    parse_mode="HTML",
+                )
+                asyncio.create_task(auto_delete_later(context.bot, chat.id, sent_r.message_id, 900))
+            except TelegramError as e:
+                logger.warning(f"Direct join rules send failed in {chat.id}: {e}")
+
     elif was_member and not is_member and new_st in ("left", "kicked"):
-        custom_exit = (grp.get("exit_text") or "").strip()
-        if custom_exit:
-            text = (
-                esc(custom_exit)
-                .replace("{user}", mention)
-                .replace("{name}", mention)
-                .replace("{group}", group_name)
-            )
+        if new_st == "kicked":
+            text = f"🚫🔥 {mention} <b>KI GAND PR LAAT PD GAI H!</b> 🔥🚫"
+            try:
+                sent_e = await context.bot.send_message(chat_id=chat.id, text=text, parse_mode="HTML")
+                asyncio.create_task(auto_delete_later(context.bot, chat.id, sent_e.message_id, 900))
+            except TelegramError as e:
+                logger.warning(f"Kick msg failed in {chat.id}: {e}")
         else:
-            action = "remove kar diya gaya" if new_st == "kicked" else "group chhod kar chale gaye"
-            text = f"👋 {mention} {action}."
-        try:
-            await context.bot.send_message(chat_id=chat.id, text=text, parse_mode="HTML")
-        except TelegramError as e:
-            logger.warning(f"Exit send failed in {chat.id}: {e}")
+            # Member left on their own -> msg (15 min auto-delete) + BAN + DM to Group Owner
+            text = f"🏃💨 {mention} <b>BHAG GYA BKL!</b>"
+            try:
+                sent_e = await context.bot.send_message(chat_id=chat.id, text=text, parse_mode="HTML")
+                asyncio.create_task(auto_delete_later(context.bot, chat.id, sent_e.message_id, 900))
+            except TelegramError as e:
+                logger.warning(f"Leave msg failed in {chat.id}: {e}")
+
+            ban_status = "✅ Banned successfully"
+            try:
+                await context.bot.ban_chat_member(chat_id=chat.id, user_id=member.id)
+            except TelegramError as ban_err:
+                ban_status = f"❌ Ban failed ({esc(ban_err)})"
+                logger.error(f"LEAVE AUTO-BAN FAILED in {chat.id} for {member.id}: {ban_err}")
+
+            await notify_group_owner(
+                context,
+                chat.id,
+                f"🚪 <b>Member Left &amp; Auto-Ban Report</b>\n"
+                f"📌 <b>Group:</b> {group_name}\n"
+                f"👤 <b>User:</b> {mention} (@{esc(member.username or 'no_username')}, ID: <code>{member.id}</code>)\n"
+                f"🔨 <b>Status:</b> {ban_status}",
+            )
 
 
 # ==================== JOIN REQUEST & RULES AGREEMENT ====================
@@ -624,7 +738,7 @@ async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rules_body:
         await msg.reply_text(
             "📜 <b>Rules Set Karne Ka Tarika:</b>\n"
-            "<code>/setrules 1. No spam\n2. No external links</code>\n"
+            "<code>/setrules &lt;aapke rules&gt;</code>\n"
             "Ya kisi rules message par reply karke <code>/setrules</code> likhein.",
             parse_mode="HTML",
         )
@@ -634,7 +748,7 @@ async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     update_group_field(chat.id, "rules_text", rules_body)
     await msg.reply_text(
         "✅ <b>Is group ke rules save ho gaye hain!</b>\n"
-        "Jab bhi koi naya user Join Request bhejega, Bhalu DM me ye rules bhej kar approval lega.",
+        "Join Request aur Direct Join dono pe yahi Rule Book jayegi.",
         parse_mode="HTML",
     )
 
@@ -649,13 +763,7 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
     ensure_group(chat.id, chat.title or "Unnamed")
     grp = get_group(chat.id) or {}
 
-    rules = (grp.get("rules_text") or "").strip()
-    if not rules:
-        rules = (
-            "1. Group me spam ya flood na karein.\n"
-            "2. External Telegram group/bot links share na karein.\n"
-            "3. Admins aur members ki respect karein."
-        )
+    rules = (grp.get("rules_text") or "").strip() or DEFAULT_RULES_TEXT
 
     with db_ctx() as conn:
         conn.execute(
@@ -665,7 +773,7 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
 
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ I Agree", callback_data=f"joinreq:agree:{chat.id}:{user.id}"),
+            InlineKeyboardButton("✅ I Accept", callback_data=f"joinreq:agree:{chat.id}:{user.id}"),
             InlineKeyboardButton("❌ Decline", callback_data=f"joinreq:decline:{chat.id}:{user.id}"),
         ]
     ])
@@ -675,9 +783,9 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
         await context.bot.send_message(
             chat_id=target_dm,
             text=(
-                f"📜 <b>{esc(chat.title)} — Group Rules</b>\n\n"
+                f"📜 <b>{esc(chat.title)} — Rule Book</b>\n\n"
                 f"{esc(rules)}\n\n"
-                f"Join request approve karne ke liye neeche <b>I Agree</b> dabayein:"
+                f"👇 <b>Tap I Accept to enter!</b>"
             ),
             reply_markup=keyboard,
             parse_mode="HTML",
@@ -731,6 +839,37 @@ async def on_joinreq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
+async def on_rulesaccept_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Unmutes direct-joined member when they tap I Accept in group."""
+    query = update.callback_query
+    user = query.from_user
+    parts = query.data.split(":")
+    if len(parts) < 3:
+        await query.answer()
+        return
+
+    target_chat_id = int(parts[1])
+    expected_uid = int(parts[2])
+
+    if user.id != expected_uid:
+        await query.answer("Ye button sirf naye member ke liye hai!", show_alert=True)
+        return
+
+    await query.answer("Rules Accepted! ✅")
+    try:
+        await context.bot.restrict_chat_member(
+            chat_id=target_chat_id,
+            user_id=user.id,
+            permissions=get_full_permissions(),
+        )
+        await query.edit_message_text(
+            f"✅ {user.mention_html()} ne rules accept kar liye hain! Ab aap chat kar sakte hain.",
+            parse_mode="HTML",
+        )
+    except TelegramError as e:
+        logger.warning(f"Unmute after rulesaccept failed for {user.id} in {target_chat_id}: {e}")
+
+
 # ==================== INTERACTIVE /help (NO OWNER COMMANDS) ====================
 HELP_SECTIONS = {
     "setup": (
@@ -739,24 +878,22 @@ HELP_SECTIONS = {
         "• <code>/setpics</code> — Pics topic set karne ke liye (topic ke andar)\n"
         "• <code>/setvideos</code> — Videos topic set karne ke liye\n"
         "• <code>/setlongvideos</code> — Long Videos (&gt;20 min) topic set karne ke liye\n"
-        "• <code>/setlinks</code> — Links topic set karne ke liye\n"
-        "• <code>/setcaptions</code> — Captions topic set karne ke liye\n"
         "• <code>/lockname Naya Naam</code> — Group ya topic ka naam update &amp; lock karne ke liye\n"
         "• <code>/id</code> — Chat aur Topic ID dekhne ke liye"
     ),
     "moderation": (
         "🛡️ <b>Moderation &amp; Rules</b>\n\n"
-        "• Non-admin members agar koi <code>/</code> command bhejenge toh command delete hogi aur warning milegi.\n"
-        "• External Telegram group/bot links aur flood/repeated spam automatically block hote hain.\n"
-        "• 3rd warning par user ban hota hai (sirf spam message delete hota hai).\n"
-        "• <code>/setrules &lt;rules&gt;</code> — Join request bhejne wale naye members ke liye DM rules set karein (I Agree par auto-approve)."
+        "• Non-admin members agar koi <code>/</code> command bhejenge toh delete hogi aur warning milegi.\n"
+        "• Non-admin ka koi bhi link delete hokar Group Owner ke DM me jayega.\n"
+        "• External Telegram links &amp; repeated messages par auto mute/ban lagta hai.\n"
+        "• <code>/setrules &lt;rules&gt;</code> — Join request &amp; direct join ke liye Rule Book set karein."
     ),
     "sorting": (
         "🗂️ <b>Media Sorting &amp; Stats</b>\n\n"
-        "• Group me bheji gayi Photos, Videos, Long Videos (&gt;20 min), Links aur Captions automatically apne locked topics me sort hoti hain.\n"
-        "• Duplicate media aur duplicate links auto-remove hote hain (Admin priority ke saath).\n"
+        "• Group me bheji gayi Photos, Videos, aur Long Videos (&gt;20 min) automatically apne locked topics me sort hoti hain.\n"
+        "• Captions auto-remove ho jaate hain aur duplicate media filter hota hai (Admin priority ke saath).\n"
         "• <code>@Bhalu Hi</code> ya <code>/latestcount</code> — Group ke latest media &amp; member stats dekhein.\n"
-        "• <code>/setcount</code> — Initial historical counts (Photos, Videos, Long Videos) set karein."
+        "• <code>/setcount</code> — Initial historical counts set karein."
     ),
     "transfer": (
         "📦 <b>Media Transfer &amp; Scheduler</b>\n\n"
@@ -764,15 +901,13 @@ HELP_SECTIONS = {
         "2. Aakhiri media par reply karke <code>/setend</code> bhejein.\n"
         "3. Destination group me jaakar <code>/transfer</code> chalayein.\n"
         "• <code>/tstatus</code> — Live transfer progress | <code>/stoptransfer</code> — Transfer rokein.\n"
-        "• <b>DM Scheduler (Group Admins):</b> Bhalu ke DM me <code>/schedule</code> bhejkar apne admin groups select karein aur photos/videos/text queue karein (<code>/queue</code>, <code>/schedule_status</code>, <code>/pause</code>, <code>/resume</code>)."
+        "• <b>DM Scheduler (Group Admins):</b> Bhalu ke DM me <code>/schedule</code> bhejkar media queue karein."
     ),
     "welcome": (
         "👋 <b>Welcome &amp; Exit Messages</b>\n\n"
-        "• Naye member ke join karne par Bhalu automatic welcome message bhejta hai.\n"
-        "• Member ke leave ya admin ke remove karne par exit message aata hai.\n"
-        "• Telegram ke default join/leave service notifications automatically delete hote hain.\n"
-        "• <code>/setwelcome &lt;text&gt;</code> — Custom welcome message set karein (<code>{user}</code> aur <code>{group}</code> use kar sakte hain).\n"
-        "• <code>/setexit &lt;text&gt;</code> — Custom exit message set karein."
+        "• Naye member ke join karne par Bhalu random welcome message + Rule Book bhejta hai (15 min baad auto-delete).\n"
+        "• Member leave kare toh bye msg (15 min auto-delete) + auto-ban + Group Owner ko DM alert jaata hai.\n"
+        "• <code>/setwelcome &lt;text&gt;</code> — Custom welcome message set karein (<code>{user}</code> aur <code>{group}</code> use kar sakte hain)."
     ),
 }
 
@@ -974,7 +1109,6 @@ async def on_setcount_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def auto_stats_background_loop(app: Application):
-    """Har 6 ghante me sirf un groups me stats bhejta hai jahan naya media upload hua ho."""
     await asyncio.sleep(60)
     while True:
         try:
@@ -1116,9 +1250,7 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Ab apne har topic ke andar jaakar ye commands bhejein:\n"
             "• <code>/setpics</code> — Pics topic me\n"
             "• <code>/setvideos</code> — Videos topic me\n"
-            "• <code>/setlongvideos</code> — Long Videos (&gt;20m) topic me\n"
-            "• <code>/setlinks</code> — Links topic me\n"
-            "• <code>/setcaptions</code> — Captions topic me",
+            "• <code>/setlongvideos</code> — Long Videos (&gt;20m) topic me",
             parse_mode="HTML",
         )
 
@@ -1135,8 +1267,6 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ("pics_topic", "pics_name", "Pics"),
             ("videos_topic", "videos_name", "Videos"),
             ("long_videos_topic", "long_videos_name", "Long Videos"),
-            ("links_topic", "links_name", "Links"),
-            ("captions_topic", "captions_name", "Captions"),
         ]
 
         created_list = []
@@ -1204,14 +1334,6 @@ async def cmd_setlongvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await set_topic_handler(update, context, "long_videos_topic", "long_videos_name", "Long Videos")
 
 
-async def cmd_setlinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await set_topic_handler(update, context, "links_topic", "links_name", "Links")
-
-
-async def cmd_setcaptions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await set_topic_handler(update, context, "captions_topic", "captions_name", "Captions")
-
-
 async def cmd_lockname(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -1236,8 +1358,6 @@ async def cmd_lockname(update: Update, context: ContextTypes.DEFAULT_TYPE):
             grp.get("pics_topic"): "pics_name",
             grp.get("videos_topic"): "videos_name",
             grp.get("long_videos_topic"): "long_videos_name",
-            grp.get("links_topic"): "links_name",
-            grp.get("captions_topic"): "captions_name",
         }
         col = topic_map.get(thread_id)
         if not col:
@@ -1292,8 +1412,7 @@ async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <b>{esc(r['title'])}</b> (<code>{r['chat_id']}</code>)\n"
             f"  👥 Members: {m_count} | Mode: {r['setup_mode']}\n"
             f"  👤 Added by: {r['added_by']}\n"
-            f"  📈 Sorted: Pics({r['stats_pics']}) | Vid({r['stats_videos']}) | "
-            f"Long({r['stats_long']}) | Links({r['stats_links']}) | Cap({r['stats_captions']})\n"
+            f"  📈 Sorted: Pics({r['stats_pics']}) | Vid({r['stats_videos']}) | Long({r['stats_long']})\n"
         )
 
     full_text = "\n".join(lines)
@@ -1301,14 +1420,13 @@ async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(full_text[i : i + 4000], parse_mode="HTML")
 
 
-# ==================== SERVICE EVENTS (NAME LOCK + WELCOME/EXIT CLEANUP) ====================
+# ==================== SERVICE EVENTS (NAME LOCK + JOIN/LEAVE CLEANUP) ====================
 async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
     if not msg or chat.type not in ("group", "supergroup"):
         return
 
-    # Delete Telegram's default join/leave service notifications
     if msg.new_chat_members or msg.left_chat_member:
         await safe_delete(msg)
         return
@@ -1331,8 +1449,6 @@ async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
             grp.get("pics_topic"): grp.get("pics_name"),
             grp.get("videos_topic"): grp.get("videos_name"),
             grp.get("long_videos_topic"): grp.get("long_videos_name"),
-            grp.get("links_topic"): grp.get("links_name"),
-            grp.get("captions_topic"): grp.get("captions_name"),
         }
         expected_name = topic_name_map.get(thread_id)
         if expected_name and msg.forum_topic_edited.name != expected_name:
@@ -1346,7 +1462,7 @@ async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.warning(f"Failed to revert topic name: {e}")
 
 
-# ==================== MEDIA TRANSFER (FIXED RETRY, ADMIN CHECKS & RESTART RECOVERY) ====================
+# ==================== MEDIA TRANSFER ====================
 async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
@@ -1507,8 +1623,6 @@ async def _transfer_worker(
                 )
                 await safe_delete(temp)
 
-                caption_text = temp.caption or ""
-
                 if temp.photo:
                     photo = temp.photo[-1]
                     await route_media_item(
@@ -1517,7 +1631,6 @@ async def _transfer_worker(
                         item_type="photo",
                         unique_key=photo.file_unique_id,
                         file_id=photo.file_id,
-                        caption=caption_text,
                         sender_is_admin=True,
                     )
                     transferred += 1
@@ -1533,7 +1646,6 @@ async def _transfer_worker(
                         item_type=item_type,
                         unique_key=video.file_unique_id,
                         file_id=video.file_id,
-                        caption=caption_text,
                         sender_is_admin=True,
                     )
                     transferred += 1
@@ -1682,14 +1794,13 @@ async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Abhi koi active transfer nahi chal raha.")
 
 
-# ==================== CORE ROUTING & ADMIN PRIORITY DEDUP ====================
+# ==================== CORE ROUTING & ADMIN PRIORITY DEDUP (NO CAPTIONS, 3 TOPICS ONLY) ====================
 async def route_media_item(
     bot,
     grp: dict,
     item_type: str,
     unique_key: str,
     file_id: str,
-    caption: str,
     sender_is_admin: bool,
     fallback_general: bool = False,
 ) -> bool:
@@ -1751,83 +1862,7 @@ async def route_media_item(
         logger.warning(f"Failed sending {item_type} in {chat_id}: {e}")
         return False
 
-    captions_topic = grp.get("captions_topic")
-    if caption and caption.strip() and captions_topic:
-        try:
-            if item_type == "photo":
-                await bot.send_photo(
-                    chat_id=chat_id,
-                    message_thread_id=captions_topic,
-                    photo=file_id,
-                    caption=caption,
-                )
-            else:
-                await bot.send_video(
-                    chat_id=chat_id,
-                    message_thread_id=captions_topic,
-                    video=file_id,
-                    caption=caption,
-                )
-            if not replaced_existing:
-                increment_stat(chat_id, "stats_captions")
-        except TelegramError as e:
-            logger.warning(f"Failed sending to Captions topic in {chat_id}: {e}")
-
     return True
-
-
-async def route_link_item(
-    bot,
-    grp: dict,
-    url: str,
-    full_text: str,
-    sender_is_admin: bool,
-):
-    chat_id = grp["chat_id"]
-    links_topic = grp.get("links_topic")
-    if not links_topic:
-        return
-
-    norm = normalize_url(url)
-    with db_ctx() as conn:
-        existing = conn.execute(
-            "SELECT * FROM media_items WHERE chat_id = ? AND item_type = 'link' AND unique_key = ?",
-            (chat_id, norm),
-        ).fetchone()
-
-    replaced_existing = False
-    if existing:
-        if sender_is_admin and existing["is_admin"] == 0:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=existing["posted_msg_id"])
-            except TelegramError:
-                pass
-            replaced_existing = True
-        else:
-            return
-
-    try:
-        sent = await bot.send_message(
-            chat_id=chat_id,
-            message_thread_id=links_topic,
-            text=full_text,
-            disable_web_page_preview=False,
-        )
-        with db_ctx() as conn:
-            conn.execute(
-                """
-                INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin)
-                VALUES (?, 'link', ?, ?, ?, ?)
-                ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET
-                    posted_msg_id = excluded.posted_msg_id,
-                    is_admin = excluded.is_admin
-                """,
-                (chat_id, norm, links_topic, sent.message_id, 1 if sender_is_admin else 0),
-            )
-        if not replaced_existing:
-            increment_stat(chat_id, "stats_links")
-    except TelegramError as e:
-        logger.warning(f"Failed routing link in {chat_id}: {e}")
 
 
 # ==================== BULK MEDIA SCHEDULER (GROUP ADMINS IN BHALU DM ONLY) ====================
@@ -1865,7 +1900,6 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
 
-    # Strictly DM only
     if chat.type != "private":
         try:
             await update.effective_message.reply_text("⚠️ <code>/schedule</code> sirf Bhalu ke personal DM me use karein.", parse_mode="HTML")
@@ -1883,7 +1917,6 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Clean up selections for groups where user is no longer admin
     eligible_ids = {g["chat_id"] for g in eligible_groups}
     with db_ctx() as conn:
         for cid in _get_selected_group_ids_for_user(user.id):
@@ -1969,7 +2002,7 @@ async def on_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.edit_message_text(
             f"📥 <b>Batch #{batch_id} Ready!</b>\n"
             f"Selected Groups: <b>{len(selected_ids)}</b>\n\n"
-            f"Ab is DM me apni photos, videos, ya text messages bhejte jayein (1 se 3,000+ tak).\n"
+            f"Ab is DM me apni photos, videos, ya text messages bhejte jayein.\n"
             f"Har 15 minute me next group me delivery hoti rahegi.\n"
             f"Status dekhne ke liye <code>/schedule_status</code> aur queue ke liye <code>/queue</code> bhejein.",
             parse_mode="HTML",
@@ -2231,7 +2264,6 @@ async def _deliver_single_scheduled_item(app: Application, delivery: dict) -> tu
     if not grp or grp.get("is_active") == 0:
         return False, "Group inactive or bot removed"
 
-    # Verify sender is still admin of target group (or owner)
     if sender_uid and not is_owner(sender_uid):
         try:
             member = await app.bot.get_chat_member(chat_id, sender_uid)
@@ -2241,7 +2273,6 @@ async def _deliver_single_scheduled_item(app: Application, delivery: dict) -> tu
             return False, f"Admin check failed: {e}"
 
     mtype = delivery["media_type"]
-    caption = delivery["caption"] or ""
     text_content = delivery["text_content"] or ""
     file_id = delivery["file_id"] or ""
     unique_key = delivery["file_unique_id"] or f"sched_{delivery['item_id']}"
@@ -2259,17 +2290,16 @@ async def _deliver_single_scheduled_item(app: Application, delivery: dict) -> tu
                     item_type=mtype,
                     unique_key=unique_key,
                     file_id=file_id,
-                    caption=caption,
                     sender_is_admin=True,
                     fallback_general=True,
                 )
                 return (True, "") if ok else (False, "Topic routing send failed")
             else:
                 if mtype == "photo":
-                    await app.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption or None)
+                    await app.bot.send_photo(chat_id=chat_id, photo=file_id)
                     increment_stat(chat_id, "stats_pics")
                 else:
-                    await app.bot.send_video(chat_id=chat_id, video=file_id, caption=caption or None)
+                    await app.bot.send_video(chat_id=chat_id, video=file_id)
                     stat_col = "stats_long" if mtype == "long_video" else "stats_videos"
                     increment_stat(chat_id, stat_col)
                 return True, ""
@@ -2281,7 +2311,6 @@ async def _deliver_single_scheduled_item(app: Application, delivery: dict) -> tu
 
 
 async def scheduler_background_loop(app: Application):
-    """Persistent DB queue worker: delivers 1 item to next selected group every 15 minutes."""
     await asyncio.sleep(15)
     while True:
         try:
@@ -2333,7 +2362,6 @@ async def scheduler_background_loop(app: Application):
 
 # ==================== SAFE SQLITE BACKUP & VALIDATED RESTORE ====================
 def _create_sqlite_snapshot() -> str:
-    """Uses SQLite Online Backup API for a corruption-free snapshot even in WAL mode."""
     fd, path = tempfile.mkstemp(prefix="bhalu_backup_", suffix=".db")
     os.close(fd)
     src = sqlite3.connect(DB_PATH, timeout=30)
@@ -2490,7 +2518,6 @@ async def on_restore_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def auto_db_backup_loop(app: Application):
-    """Sends a corruption-free SQLite backup to Owner DM every 6 hours."""
     await asyncio.sleep(120)
     while True:
         try:
@@ -2519,7 +2546,6 @@ async def auto_db_backup_loop(app: Application):
 
 # ==================== NON-ADMIN COMMAND BLOCKER & PRIVATE DM HANDLER ====================
 async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Blocks any /command sent by a non-admin in groups, issues a warning, and stops propagation."""
     msg = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
@@ -2538,7 +2564,6 @@ async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAU
 
 
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles Group Admin DM media/text queueing for the scheduler."""
     msg = update.effective_message
     user = update.effective_user
     if not msg or not user or user.is_bot:
@@ -2615,6 +2640,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text_content = msg.text or msg.caption or ""
     thread_id = msg.message_thread_id
+    urls = extract_urls(text_content)
 
     # 0. HANDLE INTERACTIVE /setcount NUMERIC INPUT FROM ADMIN
     pending = awaiting_input.get((chat.id, user.id))
@@ -2658,13 +2684,89 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
             return
 
-    # 1. ANTI-SPAM & EXTERNAL GROUP/BOT LINK CHECK (NON-ADMINS ONLY)
+    # 1. ANTI-SPAM, LINKS & REPEATED MESSAGE CHECK (NON-ADMINS ONLY)
     if not sender_is_admin:
-        if has_external_group_or_bot_link(text_content):
+        # 1a. Any Link from Non-Admin -> delete + DM to Group Owner (+ warning ladder if external TG/bot link)
+        if urls or has_external_group_or_bot_link(text_content):
             await safe_delete(msg)
-            await issue_warning(update, context, chat.id, user, is_external_link=True)
+            await notify_group_owner(
+                context,
+                f"🔗 <b>Link Blocked in Group!</b>\n"
+                f"📌 <b>Group:</b> {esc(chat.title)}\n"
+                f"👤 <b>User:</b> {user.mention_html()} (@{esc(user.username or 'no_username')}, ID: <code>{user.id}</code>)\n"
+                f"📝 <b>Message:</b>\n<code>{esc(text_content)}</code>",
+            )
+            if has_external_group_or_bot_link(text_content):
+                await issue_warning(update, context, chat.id, user, is_external_link=True)
             return
 
+        # 1b. Repeated Message Check (Text + Caption)
+        # 3rd same msg -> 20 min mute | 5th same msg -> 1 day mute | 6th+ -> BAN
+        clean_txt = text_content.strip().lower()
+        if clean_txt:
+            key = (chat.id, user.id)
+            last_txt, rep_count = user_last_texts.get(key, ("", 0))
+            if clean_txt == last_txt:
+                rep_count += 1
+            else:
+                rep_count = 1
+            user_last_texts[key] = (clean_txt, rep_count)
+
+            mention = user.mention_html()
+            if rep_count == 3:
+                await safe_delete(msg)
+                try:
+                    until = datetime.now(timezone.utc) + timedelta(minutes=20)
+                    await context.bot.restrict_chat_member(
+                        chat_id=chat.id,
+                        user_id=user.id,
+                        permissions=ChatPermissions(can_send_messages=False),
+                        until_date=until,
+                    )
+                    await context.bot.send_message(
+                        chat_id=chat.id,
+                        message_thread_id=thread_id,
+                        text=f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI — 20 MIN MUTE!</b> 🚨⚠️",
+                        parse_mode="HTML",
+                    )
+                except TelegramError as e:
+                    logger.error(f"3rd repeat mute failed in {chat.id} for {user.id}: {e}")
+                return
+            elif rep_count == 5:
+                await safe_delete(msg)
+                try:
+                    until = datetime.now(timezone.utc) + timedelta(days=1)
+                    await context.bot.restrict_chat_member(
+                        chat_id=chat.id,
+                        user_id=user.id,
+                        permissions=ChatPermissions(can_send_messages=False),
+                        until_date=until,
+                    )
+                    await context.bot.send_message(
+                        chat_id=chat.id,
+                        message_thread_id=thread_id,
+                        text=f"⚠️🚨 {mention} <b>ABHI BHI NHI MAAN RHA? 1 DIN KE LIYE MUTE!</b> 🚨⚠️",
+                        parse_mode="HTML",
+                    )
+                except TelegramError as e:
+                    logger.error(f"5th repeat mute failed in {chat.id} for {user.id}: {e}")
+                return
+            elif rep_count >= 6:
+                await safe_delete(msg)
+                user_last_texts[key] = ("", 0)
+                try:
+                    await context.bot.send_message(
+                        chat_id=chat.id,
+                        message_thread_id=thread_id,
+                        text=f"🚫🔥 {mention} <b>KI GAND PR LAAT MAAR DI GAI H!</b> 🔥🚫",
+                        parse_mode="HTML",
+                    )
+                    await context.bot.ban_chat_member(chat_id=chat.id, user_id=user.id, revoke_messages=False)
+                except TelegramError as ban_err:
+                    logger.error(f"6th repeat BAN FAILED in {chat.id} for {user.id}: {ban_err}")
+                return
+
+        # 1c. Flood Check
         if not msg.media_group_id:
             now_ts = time.time()
             key = (chat.id, user.id)
@@ -2674,22 +2776,6 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if len(timestamps) > FLOOD_LIMIT:
                 user_timestamps[key] = []
-                await safe_delete(msg)
-                await issue_warning(update, context, chat.id, user, is_external_link=False)
-                return
-
-        if msg.text:
-            key = (chat.id, user.id)
-            clean_txt = msg.text.strip().lower()
-            last_txt, rep_count = user_last_texts.get(key, ("", 0))
-            if clean_txt == last_txt and len(clean_txt) > 0:
-                rep_count += 1
-            else:
-                rep_count = 1
-            user_last_texts[key] = (clean_txt, rep_count)
-
-            if rep_count >= 3:
-                user_last_texts[key] = ("", 0)
                 await safe_delete(msg)
                 await issue_warning(update, context, chat.id, user, is_external_link=False)
                 return
@@ -2711,14 +2797,10 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         grp.get("pics_topic"),
         grp.get("videos_topic"),
         grp.get("long_videos_topic"),
-        grp.get("links_topic"),
-        grp.get("captions_topic"),
     }
     managed_topics.discard(None)
 
-    urls = extract_urls(text_content)
-
-    # 3. HANDLE PHOTOS
+    # 3. HANDLE PHOTOS (caption stripped)
     if msg.photo:
         photo = msg.photo[-1]
         await safe_delete(msg)
@@ -2728,14 +2810,11 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             item_type="photo",
             unique_key=photo.file_unique_id,
             file_id=photo.file_id,
-            caption=msg.caption or "",
             sender_is_admin=sender_is_admin,
         )
-        if urls:
-            await route_link_item(context.bot, grp, urls[0], text_content, sender_is_admin)
         return
 
-    # 4. HANDLE VIDEOS
+    # 4. HANDLE VIDEOS (caption stripped)
     if msg.video:
         video = msg.video
         is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
@@ -2747,20 +2826,11 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             item_type=item_type,
             unique_key=video.file_unique_id,
             file_id=video.file_id,
-            caption=msg.caption or "",
             sender_is_admin=sender_is_admin,
         )
-        if urls:
-            await route_link_item(context.bot, grp, urls[0], text_content, sender_is_admin)
         return
 
-    # 5. HANDLE LINKS (TEXT MESSAGES WITH URL)
-    if urls:
-        await safe_delete(msg)
-        await route_link_item(context.bot, grp, urls[0], text_content, sender_is_admin)
-        return
-
-    # 6. AUTO-SHIFT PLAIN TEXT SENT INSIDE MANAGED MEDIA/LINKS TOPICS (NO WARNING)
+    # 5. AUTO-SHIFT PLAIN TEXT SENT INSIDE MANAGED MEDIA TOPICS
     if msg.text and thread_id in managed_topics:
         await safe_delete(msg)
         try:
@@ -2829,22 +2899,19 @@ async def on_bot_shutdown(app: Application):
             pass
 
 
-# ==================== MAIN ENTRYPOINT (PYTHON 3.14 SAFE) ====================
+# ==================== MAIN ENTRYPOINT ====================
 async def start_bot():
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # Membership & Join Requests
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_chat_join_request))
 
-    # Block non-admin slash commands in groups FIRST (Group -1)
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, on_non_admin_group_command),
         group=-1,
     )
 
-    # Core & Group Commands
     app.add_handler(CommandHandler("setowner", cmd_setowner))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -2855,25 +2922,19 @@ async def start_bot():
     app.add_handler(CommandHandler("setwelcome", cmd_setwelcome))
     app.add_handler(CommandHandler("setexit", cmd_setexit))
 
-    # Topic Setup Commands
     app.add_handler(CommandHandler("setpics", cmd_setpics))
     app.add_handler(CommandHandler("setvideos", cmd_setvideos))
     app.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
-    app.add_handler(CommandHandler("setlinks", cmd_setlinks))
-    app.add_handler(CommandHandler("setcaptions", cmd_setcaptions))
 
-    # Statistics Commands
     app.add_handler(CommandHandler("latestcount", cmd_latestcount))
     app.add_handler(CommandHandler("setcount", cmd_setcount))
 
-    # Transfer Commands
     app.add_handler(CommandHandler("setstart", cmd_setstart))
     app.add_handler(CommandHandler("setend", cmd_setend))
     app.add_handler(CommandHandler("transfer", cmd_transfer))
     app.add_handler(CommandHandler("tstatus", cmd_tstatus))
     app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
 
-    # Scheduler Commands (Group Admins in Bhalu DM) & DB Backup Commands (Owner DM)
     app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
@@ -2886,15 +2947,14 @@ async def start_bot():
     app.add_handler(CommandHandler("backupdb", cmd_backupdb))
     app.add_handler(CommandHandler("restoredb", cmd_restoredb))
 
-    # Inline Button Callbacks
     app.add_handler(CallbackQueryHandler(on_setup_callback, pattern="^setup_"))
     app.add_handler(CallbackQueryHandler(on_help_callback, pattern="^help:"))
     app.add_handler(CallbackQueryHandler(on_setcount_callback, pattern="^setcnt:"))
     app.add_handler(CallbackQueryHandler(on_joinreq_callback, pattern="^joinreq:"))
+    app.add_handler(CallbackQueryHandler(on_rulesaccept_callback, pattern="^rulesaccept:"))
     app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
     app.add_handler(CallbackQueryHandler(on_restore_callback, pattern="^restore:"))
 
-    # Service Events (Name Lock + Join/Leave Notification Cleanup)
     app.add_handler(
         MessageHandler(
             filters.StatusUpdate.NEW_CHAT_TITLE
@@ -2905,7 +2965,6 @@ async def start_bot():
         )
     )
 
-    # Restore DB Document Upload in Owner DM
     app.add_handler(
         MessageHandler(
             filters.ChatType.PRIVATE & filters.Document.ALL,
@@ -2913,7 +2972,6 @@ async def start_bot():
         )
     )
 
-    # Group Messages & Group Admin DM Scheduler Queue Input
     app.add_handler(
         MessageHandler(
             filters.ChatType.GROUPS & ~filters.COMMAND,
@@ -2966,4 +3024,4 @@ def main():
 if __name__ == "__main__":
     main()
 
-# ==================== BHALU BOT FINAL CODE END (YAHAN POORA HUA) ====================
+# ==================== BHALU BOT FINAL CODE END ====================
