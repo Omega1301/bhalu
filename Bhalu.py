@@ -476,22 +476,7 @@ def has_external_group_or_bot_link(text: str) -> bool:
     return bool(EXTERNAL_TG_REGEX.search(text))
 
 
-def get_full_permissions() -> ChatPermissions:
-    return ChatPermissions(
-        can_send_messages=True,
-        can_send_audios=True,
-        can_send_documents=True,
-        can_send_photos=True,
-        can_send_videos=True,
-        can_send_video_notes=True,
-        can_send_voice_notes=True,
-        can_send_polls=True,
-        can_send_other_messages=True,
-        can_add_web_page_previews=True,
-    )
-
-
-# ==================== WARNING & PUNISHMENT SYSTEM ====================
+# ==================== WARNING & PUNISHMENT SYSTEM (CLEAN MESSAGES) ====================
 async def issue_warning(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -520,9 +505,9 @@ async def issue_warning(
     try:
         if new_count == 1:
             if is_external_link:
-                text = f"⚠️🚨 {mention} <b>LINK MT DAAL LALA NHI TO GAND TOD DI JAYEGI — 1ST WARNING!</b> 🚨⚠️"
+                text = f"⚠️🚨 {mention} <b>LINK MT DAAL LALA NHI TO GAND TOD DI JAYEGI!</b> 🚨⚠️"
             else:
-                text = f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI — 1ST WARNING!</b> 🚨⚠️"
+                text = f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI!</b> 🚨⚠️"
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
@@ -538,9 +523,7 @@ async def issue_warning(
                     permissions=ChatPermissions(can_send_messages=False),
                     until_date=until,
                 )
-                text = f"⚠️🚨 {mention} <b>TERE GAND JLDI HI MAREGI — 1 DIN KE LIYE MUTE!</b> 🚨⚠️"
-            else:
-                text = f"⚠️🚨 {mention} <b>TERE GAND JLDI HI MAREGI!</b> 🚨⚠️"
+            text = f"⚠️🚨 {mention} <b>TERE GAND JLDI HI MAREGI!</b> 🚨⚠️"
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
@@ -605,7 +588,7 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles Random Welcome, Rule Book on Direct Join, Exit/Kick, Auto-Ban on Leave & 15-min Auto-Delete."""
+    """Handles Random Welcome, Exit/Kick, Auto-Ban on Leave & 15-min Auto-Delete (No group Rule Book spam)."""
     result = update.chat_member
     if not result:
         return
@@ -633,7 +616,7 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
     group_name = esc(chat.title or "Group")
 
     if not was_member and is_member:
-        # 1. Random Welcome Message (Auto-delete after 15 min)
+        # Random Welcome Message (Auto-delete after 15 min)
         custom_welcome = (grp.get("welcome_text") or "").strip()
         if custom_welcome:
             text = (
@@ -651,36 +634,6 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
             asyncio.create_task(auto_delete_later(context.bot, chat.id, sent_w.message_id, 900))
         except TelegramError as e:
             logger.warning(f"Welcome send failed in {chat.id}: {e}")
-
-        # 2. Direct Join Rule Book + Mute until I Accept (Auto-delete after 15 min)
-        if new_st == "member":
-            rules = (grp.get("rules_text") or "").strip() or DEFAULT_RULES_TEXT
-            try:
-                await context.bot.restrict_chat_member(
-                    chat_id=chat.id,
-                    user_id=member.id,
-                    permissions=ChatPermissions(can_send_messages=False),
-                )
-            except TelegramError as e:
-                logger.warning(f"Direct join mute failed for {member.id} in {chat.id}: {e}")
-
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ I Accept", callback_data=f"rulesaccept:{chat.id}:{member.id}")]
-            ])
-            try:
-                sent_r = await context.bot.send_message(
-                    chat_id=chat.id,
-                    text=(
-                        f"{mention}\n\n"
-                        f"{esc(rules)}\n\n"
-                        f"👇 <b>Chat karne ke liye neeche I Accept par click karein!</b>"
-                    ),
-                    reply_markup=keyboard,
-                    parse_mode="HTML",
-                )
-                asyncio.create_task(auto_delete_later(context.bot, chat.id, sent_r.message_id, 900))
-            except TelegramError as e:
-                logger.warning(f"Direct join rules send failed in {chat.id}: {e}")
 
     elif was_member and not is_member and new_st in ("left", "kicked"):
         if new_st == "kicked":
@@ -716,7 +669,7 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
             )
 
 
-# ==================== JOIN REQUEST & RULES AGREEMENT ====================
+# ==================== JOIN REQUEST & RULES AGREEMENT (DM ONLY) ====================
 async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -748,7 +701,7 @@ async def cmd_setrules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     update_group_field(chat.id, "rules_text", rules_body)
     await msg.reply_text(
         "✅ <b>Is group ke rules save ho gaye hain!</b>\n"
-        "Join Request aur Direct Join dono pe yahi Rule Book jayegi.",
+        "Join Request aane par Rule Book user ke DM me jayegi.",
         parse_mode="HTML",
     )
 
@@ -839,37 +792,6 @@ async def on_joinreq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
-async def on_rulesaccept_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Unmutes direct-joined member when they tap I Accept in group."""
-    query = update.callback_query
-    user = query.from_user
-    parts = query.data.split(":")
-    if len(parts) < 3:
-        await query.answer()
-        return
-
-    target_chat_id = int(parts[1])
-    expected_uid = int(parts[2])
-
-    if user.id != expected_uid:
-        await query.answer("Ye button sirf naye member ke liye hai!", show_alert=True)
-        return
-
-    await query.answer("Rules Accepted! ✅")
-    try:
-        await context.bot.restrict_chat_member(
-            chat_id=target_chat_id,
-            user_id=user.id,
-            permissions=get_full_permissions(),
-        )
-        await query.edit_message_text(
-            f"✅ {user.mention_html()} ne rules accept kar liye hain! Ab aap chat kar sakte hain.",
-            parse_mode="HTML",
-        )
-    except TelegramError as e:
-        logger.warning(f"Unmute after rulesaccept failed for {user.id} in {target_chat_id}: {e}")
-
-
 # ==================== INTERACTIVE /help (NO OWNER COMMANDS) ====================
 HELP_SECTIONS = {
     "setup": (
@@ -886,7 +808,7 @@ HELP_SECTIONS = {
         "• Non-admin members aur non-admin bots agar koi <code>/</code> command bhejenge toh delete hogi aur warning milegi.\n"
         "• Non-admin ka koi bhi link delete hokar Group Owner ke DM me jayega.\n"
         "• External Telegram links &amp; repeated messages par auto mute/ban lagta hai.\n"
-        "• <code>/setrules &lt;rules&gt;</code> — Join request &amp; direct join ke liye Rule Book set karein."
+        "• <code>/setrules &lt;rules&gt;</code> — Join request ke liye DM Rule Book set karein."
     ),
     "sorting": (
         "🗂️ <b>Media Sorting &amp; Stats</b>\n\n"
@@ -905,7 +827,7 @@ HELP_SECTIONS = {
     ),
     "welcome": (
         "👋 <b>Welcome &amp; Exit Messages</b>\n\n"
-        "• Naye member ke join karne par Bhalu random welcome message + Rule Book bhejta hai (15 min baad auto-delete).\n"
+        "• Naye member ke join karne par Bhalu random welcome message bhejta hai (15 min baad auto-delete).\n"
         "• Member leave kare toh bye msg (15 min auto-delete) + auto-ban + Group Owner ko DM alert jaata hai.\n"
         "• <code>/setwelcome &lt;text&gt;</code> — Custom welcome message set karein (<code>{user}</code> aur <code>{group}</code> use kar sakte hain)."
     ),
@@ -2729,7 +2651,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_message(
                         chat_id=chat.id,
                         message_thread_id=thread_id,
-                        text=f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI — 20 MIN MUTE!</b> 🚨⚠️",
+                        text=f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI!</b> 🚨⚠️",
                         parse_mode="HTML",
                     )
                 except TelegramError as e:
@@ -2748,7 +2670,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_message(
                         chat_id=chat.id,
                         message_thread_id=thread_id,
-                        text=f"⚠️🚨 {mention} <b>ABHI BHI NHI MAAN RHA? 1 DIN KE LIYE MUTE!</b> 🚨⚠️",
+                        text=f"⚠️🚨 {mention} <b>ABHI BHI NHI MAAN RHA?</b> 🚨⚠️",
                         parse_mode="HTML",
                     )
                 except TelegramError as e:
@@ -2954,7 +2876,6 @@ async def start_bot():
     app.add_handler(CallbackQueryHandler(on_help_callback, pattern="^help:"))
     app.add_handler(CallbackQueryHandler(on_setcount_callback, pattern="^setcnt:"))
     app.add_handler(CallbackQueryHandler(on_joinreq_callback, pattern="^joinreq:"))
-    app.add_handler(CallbackQueryHandler(on_rulesaccept_callback, pattern="^rulesaccept:"))
     app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
     app.add_handler(CallbackQueryHandler(on_restore_callback, pattern="^restore:"))
 
