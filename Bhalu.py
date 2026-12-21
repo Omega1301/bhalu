@@ -286,7 +286,7 @@ def init_db():
 
 # ==================== HELPER FUNCTIONS ====================
 URL_REGEX = re.compile(
-    r"(https?://[^\s]+|www\.[^\s]+|t\.me/[^\s]+|telegram\.me/[^\s]+)",
+    r"(https?://[^\s]+|www\.[^\s]+|t\.me/[^\s]+|telegram\.me/[^\s]+|telegram\.dog/[^\s]+|\b[a-zA-Z0-9-]+\.(com|in|net|org|co|me|ly|gg|xyz|io|info|biz|tv|app|site|link|club|top|online)\b[^\s]*)",
     re.IGNORECASE,
 )
 EXTERNAL_TG_REGEX = re.compile(
@@ -440,7 +440,7 @@ async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str):
         logger.warning(f"Owner notification failed: {e}")
 
 
-async def notify_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str):
+async def notify_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode: str = "HTML"):
     """Us specific group ke Creator/Owner ko DM bhejta hai (fallback: bot owner)."""
     target_id = 0
     try:
@@ -459,7 +459,12 @@ async def notify_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, t
         return
 
     try:
-        await context.bot.send_message(chat_id=target_id, text=text, parse_mode="HTML")
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=text,
+            parse_mode=parse_mode,
+            disable_web_page_preview=True,
+        )
     except TelegramError as e:
         logger.warning(f"Group owner DM failed (chat_id={chat_id}, owner_id={target_id}): {e}")
 
@@ -468,6 +473,28 @@ def extract_urls(text: str):
     if not text:
         return []
     return [m.group(0) for m in URL_REGEX.finditer(text)]
+
+
+def extract_all_links(msg, text_content: str) -> list[str]:
+    """Message ke text, caption, aur hidden entities se saare links nikalta hai."""
+    found = []
+    # Regex se plain text URLs
+    found.extend(extract_urls(text_content))
+    # Entities se hidden/clickable URLs
+    entities = (msg.entities or []) + (msg.caption_entities or [])
+    for e in entities:
+        if e.type == "text_link" and e.url:
+            found.append(e.url)
+        elif e.type == "url" and text_content:
+            src_text = msg.text if (msg.entities and e in msg.entities) else (msg.caption or text_content)
+            if src_text:
+                found.append(src_text[e.offset : e.offset + e.length])
+    # Duplicates hatao, order maintain rakho
+    unique = []
+    for link in found:
+        if link and link not in unique:
+            unique.append(link)
+    return unique
 
 
 def has_external_group_or_bot_link(text: str) -> bool:
@@ -2562,7 +2589,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text_content = msg.text or msg.caption or ""
     thread_id = msg.message_thread_id
-    urls = extract_urls(text_content)
+    all_links = extract_all_links(msg, text_content)
 
     # 0. HANDLE INTERACTIVE /setcount NUMERIC INPUT FROM ADMIN
     pending = awaiting_input.get((chat.id, user.id))
@@ -2608,21 +2635,15 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 1. ANTI-SPAM, LINKS & REPEATED MESSAGE CHECK (NON-ADMINS & NON-ADMIN BOTS)
     if not sender_is_admin:
-        # 1a. Any Link from Non-Admin -> delete + DM to Group Owner (+ warning ladder if external TG/bot link)
+        # 1a. Har tarah ka Link block -> Delete + DM only the link to Group Owner + Per-user warning (3rd strike = BAN)
         entities = (msg.entities or []) + (msg.caption_entities or [])
         has_entity_link = any(e.type in ("url", "text_link") for e in entities)
-        if urls or has_entity_link or has_external_group_or_bot_link(text_content):
+        if all_links or has_entity_link or has_external_group_or_bot_link(text_content):
             await safe_delete(msg)
-            await notify_group_owner(
-                context,
-                chat.id,
-                f"🔗 <b>Link Blocked in Group!</b>\n"
-                f"📌 <b>Group:</b> {esc(chat.title)}\n"
-                f"👤 <b>User:</b> {user.mention_html()} (@{esc(user.username or 'no_username')}, ID: <code>{user.id}</code>)\n"
-                f"📝 <b>Message:</b>\n<code>{esc(text_content)}</code>",
-            )
-            if has_external_group_or_bot_link(text_content):
-                await issue_warning(update, context, chat.id, user, is_external_link=True)
+            dm_text = "\n".join(all_links) if all_links else text_content.strip()
+            if dm_text:
+                await notify_group_owner(context, chat.id, dm_text, parse_mode=None)
+            await issue_warning(update, context, chat.id, user, is_external_link=True)
             return
 
         # 1b. Repeated Message Check (Text + Caption)
