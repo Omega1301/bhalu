@@ -203,6 +203,18 @@ def init_db():
         """)
 
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS spam_tracker (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                count INTEGER NOT NULL DEFAULT 0,
+                window_start INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id, kind, fingerprint)
+            )
+        """)
+
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS transfer_state (
                 user_id INTEGER PRIMARY KEY,
                 source_chat_id INTEGER,
@@ -298,6 +310,7 @@ EXTERNAL_TG_REGEX = re.compile(
 user_timestamps = {}      # (chat_id, user_id) -> [timestamps]
 user_last_texts = {}      # (chat_id, user_id) -> (last_text, repeat_count)
 active_transfers = {}     # chat_id -> {...}
+_media_dedup_locks = {}  # per-chat/media locks prevent simultaneous duplicate routing
 awaiting_input = {}       # (chat_id, user_id) -> {"mode": str, ...}
 dm_draft_queues = {}      # user_id -> {"batch_id": int, "count": int}
 
@@ -503,6 +516,51 @@ def has_external_group_or_bot_link(text: str) -> bool:
     return bool(EXTERNAL_TG_REGEX.search(text))
 
 
+# ==================== SPAM STRIKE TRACKER (PERSISTENT, 24-HOUR WINDOW) ====================
+def record_spam_strike(chat_id: int, user_id: int, kind: str, fingerprint: str = "") -> int:
+    now_ts = int(time.time())
+    with db_ctx() as conn:
+        row = conn.execute(
+            "SELECT count, window_start FROM spam_tracker WHERE chat_id=? AND user_id=? AND kind=? AND fingerprint=?",
+            (chat_id, user_id, kind, fingerprint),
+        ).fetchone()
+        if not row or now_ts - int(row["window_start"] or 0) >= 86400:
+            count = 1
+            window_start = now_ts
+        else:
+            count = int(row["count"] or 0) + 1
+            window_start = int(row["window_start"] or now_ts)
+        conn.execute(
+            "INSERT INTO spam_tracker(chat_id,user_id,kind,fingerprint,count,window_start) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(chat_id,user_id,kind,fingerprint) DO UPDATE SET count=excluded.count,window_start=excluded.window_start",
+            (chat_id, user_id, kind, fingerprint, count, window_start),
+        )
+    return count
+
+async def apply_link_or_repeat_action(update: Update, context: ContextTypes.DEFAULT_TYPE, user, strike: int, kind: str):
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    thread_id = msg.message_thread_id if msg else None
+    mention = user.mention_html()
+    if strike == 1:
+        text = f"⚠️🚨 {mention} <b>LINK MT DAAL LALA NHI TO GAND TOD DI JAYEGI!</b> 🚨⚠️"
+        await context.bot.send_message(chat_id=chat_id, message_thread_id=thread_id, text=text, parse_mode="HTML")
+    elif strike == 2:
+        text = f"⚠️🚨 {mention} <b>TERE GAND JLDI HI MAREGI!</b> 🚨⚠️"
+        await context.bot.send_message(chat_id=chat_id, message_thread_id=thread_id, text=text, parse_mode="HTML")
+    else:
+        text = f"🚫🔥 {mention} <b>KI GAND PR LAAT MAAR DI GAI H!</b> 🔥🚫"
+        await context.bot.send_message(chat_id=chat_id, message_thread_id=thread_id, text=text, parse_mode="HTML")
+        try:
+            await context.bot.send_message(chat_id=user.id, text="🚫🔥 TUNE GROUP ME SPAM KIYA, ISLIYE TU PERMANENT BAN HAI. APNI HARKATEIN SUDHAAR! 🔥🚫")
+        except TelegramError as e:
+            logger.info(f"Could not DM banned spammer {user.id}: {e}")
+        try:
+            await context.bot.ban_chat_member(chat_id=chat_id, user_id=user.id, revoke_messages=False)
+        except TelegramError as e:
+            logger.error(f"Spam ban failed in {chat_id} for {user.id}: {e}")
+
+
 # ==================== WARNING & PUNISHMENT SYSTEM (CLEAN MESSAGES) ====================
 async def issue_warning(
     update: Update,
@@ -625,10 +683,22 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     member = result.new_chat_member.user
+    old_st = result.old_chat_member.status
+    new_st = result.new_chat_member.status
+
+    # Automatically remove bots that are not group admins. Admin bots remain untouched.
+    if member.is_bot and new_st in ("member", "administrator", "creator") and old_st not in ("member", "administrator", "creator"):
+        if new_st != "administrator" and new_st != "creator":
+            try:
+                await context.bot.ban_chat_member(chat_id=chat.id, user_id=member.id, revoke_messages=False)
+                await context.bot.unban_chat_member(chat_id=chat.id, user_id=member.id, only_if_banned=True)
+                logger.info(f"Removed non-admin bot {member.id} from group {chat.id}")
+            except TelegramError as e:
+                logger.warning(f"Could not remove non-admin bot {member.id} from {chat.id}: {e}")
+        return
     if member.is_bot:
         return
 
-    old_st = result.old_chat_member.status
     new_st = result.new_chat_member.status
     was_member = old_st in ("member", "administrator", "creator") or (
         old_st == "restricted" and getattr(result.old_chat_member, "is_member", False)
@@ -1753,65 +1823,83 @@ async def route_media_item(
     sender_is_admin: bool,
     fallback_general: bool = False,
 ) -> bool:
+    """Route media once per chat/file_unique_id, including short/long video cross-checks."""
     chat_id = grp["chat_id"]
     if item_type == "photo":
         target_topic = grp.get("pics_topic")
         stat_col = "stats_pics"
+        lookup_types = ("photo",)
+        family = "photo"
     elif item_type == "long_video":
         target_topic = grp.get("long_videos_topic") or grp.get("videos_topic")
         stat_col = "stats_long"
+        lookup_types = ("video", "long_video")
+        family = "video"
     else:
         target_topic = grp.get("videos_topic")
         stat_col = "stats_videos"
+        lookup_types = ("video", "long_video")
+        family = "video"
 
     if not target_topic and not fallback_general:
         return False
 
-    with db_ctx() as conn:
-        existing = conn.execute(
-            "SELECT * FROM media_items WHERE chat_id = ? AND item_type = ? AND unique_key = ?",
-            (chat_id, item_type, unique_key),
-        ).fetchone()
-
-    replaced_existing = False
-    if existing:
-        if sender_is_admin and existing["is_admin"] == 0:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=existing["posted_msg_id"])
-            except TelegramError:
-                pass
-            replaced_existing = True
-        else:
-            return True
-
-    send_kwargs = {"chat_id": chat_id}
-    if target_topic:
-        send_kwargs["message_thread_id"] = target_topic
-
-    try:
-        if item_type == "photo":
-            sent = await bot.send_photo(photo=file_id, **send_kwargs)
-        else:
-            sent = await bot.send_video(video=file_id, **send_kwargs)
-
+    # A media item can arrive twice almost simultaneously. Serialize the check/send/save
+    # sequence so both handlers cannot pass the duplicate check before either inserts.
+    lock_key = (chat_id, family, unique_key)
+    lock = _media_dedup_locks.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        placeholders = ",".join("?" for _ in lookup_types)
         with db_ctx() as conn:
-            conn.execute(
-                """
-                INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET
-                    posted_msg_id = excluded.posted_msg_id,
-                    is_admin = excluded.is_admin
-                """,
-                (chat_id, item_type, unique_key, target_topic or 0, sent.message_id, 1 if sender_is_admin else 0),
-            )
-        if not replaced_existing:
-            increment_stat(chat_id, stat_col)
-    except TelegramError as e:
-        logger.warning(f"Failed sending {item_type} in {chat_id}: {e}")
-        return False
+            existing = conn.execute(
+                f"SELECT * FROM media_items WHERE chat_id = ? AND item_type IN ({placeholders}) AND unique_key = ? ORDER BY is_admin DESC LIMIT 1",
+                (chat_id, *lookup_types, unique_key),
+            ).fetchone()
 
-    return True
+        replaced_existing = False
+        if existing:
+            if sender_is_admin and int(existing["is_admin"] or 0) == 0:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=existing["posted_msg_id"])
+                except TelegramError as e:
+                    logger.warning(f"Could not remove lower-priority duplicate {existing['posted_msg_id']} in {chat_id}: {e}")
+                with db_ctx() as conn:
+                    conn.execute(
+                        "DELETE FROM media_items WHERE chat_id = ? AND item_type = ? AND unique_key = ?",
+                        (chat_id, existing["item_type"], unique_key),
+                    )
+                replaced_existing = True
+            else:
+                return True
+
+        send_kwargs = {"chat_id": chat_id}
+        if target_topic:
+            send_kwargs["message_thread_id"] = target_topic
+
+        try:
+            if item_type == "photo":
+                sent = await bot.send_photo(photo=file_id, **send_kwargs)
+            else:
+                sent = await bot.send_video(video=file_id, **send_kwargs)
+
+            with db_ctx() as conn:
+                # Clean up any legacy cross-category video row before saving the canonical one.
+                if family == "video":
+                    conn.execute(
+                        "DELETE FROM media_items WHERE chat_id = ? AND item_type IN ('video', 'long_video') AND unique_key = ?",
+                        (chat_id, unique_key),
+                    )
+                conn.execute(
+                    "INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin) VALUES (?, ?, ?, ?, ?, ?)",
+                    (chat_id, item_type, unique_key, target_topic or 0, sent.message_id, 1 if sender_is_admin else 0),
+                )
+            if not replaced_existing:
+                increment_stat(chat_id, stat_col)
+        except TelegramError as e:
+            logger.warning(f"Failed sending {item_type} in {chat_id}: {e}")
+            return False
+
+        return True
 
 
 # ==================== BULK MEDIA SCHEDULER (GROUP ADMINS IN BHALU DM ONLY) ====================
@@ -2633,9 +2721,8 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
             return
 
-    # 1. ANTI-SPAM, LINKS & REPEATED MESSAGE CHECK (NON-ADMINS & NON-ADMIN BOTS)
+    # 1. ANTI-SPAM: independent link and repeated-message strike counters.
     if not sender_is_admin:
-        # 1a. Har tarah ka Link block -> Delete + DM only the link to Group Owner + Per-user warning (3rd strike = BAN)
         entities = (msg.entities or []) + (msg.caption_entities or [])
         has_entity_link = any(e.type in ("url", "text_link") for e in entities)
         if all_links or has_entity_link or has_external_group_or_bot_link(text_content):
@@ -2643,73 +2730,18 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             dm_text = "\n".join(all_links) if all_links else text_content.strip()
             if dm_text:
                 await notify_group_owner(context, chat.id, dm_text, parse_mode=None)
-            await issue_warning(update, context, chat.id, user, is_external_link=True)
+            link_strike = record_spam_strike(chat.id, user.id, "link")
+            await apply_link_or_repeat_action(update, context, user, link_strike, "link")
             return
 
-        # 1b. Repeated Message Check (Text + Caption)
-        # 3rd same msg -> 20 min mute | 5th same msg -> 1 day mute | 6th+ -> BAN
-        clean_txt = text_content.strip().lower()
+        # Same text/caption: first three occurrences in 24h are allowed; 4th is strike 1.
+        clean_txt = text_content.strip().casefold()
         if clean_txt:
-            key = (chat.id, user.id)
-            last_txt, rep_count = user_last_texts.get(key, ("", 0))
-            if clean_txt == last_txt:
-                rep_count += 1
-            else:
-                rep_count = 1
-            user_last_texts[key] = (clean_txt, rep_count)
-
-            mention = user.mention_html()
-            if rep_count == 3:
+            repeat_count = record_spam_strike(chat.id, user.id, "repeat", clean_txt)
+            if repeat_count >= 4:
                 await safe_delete(msg)
-                try:
-                    until = datetime.now(timezone.utc) + timedelta(minutes=20)
-                    await context.bot.restrict_chat_member(
-                        chat_id=chat.id,
-                        user_id=user.id,
-                        permissions=ChatPermissions(can_send_messages=False),
-                        until_date=until,
-                    )
-                    await context.bot.send_message(
-                        chat_id=chat.id,
-                        message_thread_id=thread_id,
-                        text=f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI!</b> 🚨⚠️",
-                        parse_mode="HTML",
-                    )
-                except TelegramError as e:
-                    logger.error(f"3rd repeat mute failed in {chat.id} for {user.id}: {e}")
-                return
-            elif rep_count == 5:
-                await safe_delete(msg)
-                try:
-                    until = datetime.now(timezone.utc) + timedelta(days=1)
-                    await context.bot.restrict_chat_member(
-                        chat_id=chat.id,
-                        user_id=user.id,
-                        permissions=ChatPermissions(can_send_messages=False),
-                        until_date=until,
-                    )
-                    await context.bot.send_message(
-                        chat_id=chat.id,
-                        message_thread_id=thread_id,
-                        text=f"⚠️🚨 {mention} <b>ABHI BHI NHI MAAN RHA?</b> 🚨⚠️",
-                        parse_mode="HTML",
-                    )
-                except TelegramError as e:
-                    logger.error(f"5th repeat mute failed in {chat.id} for {user.id}: {e}")
-                return
-            elif rep_count >= 6:
-                await safe_delete(msg)
-                user_last_texts[key] = ("", 0)
-                try:
-                    await context.bot.send_message(
-                        chat_id=chat.id,
-                        message_thread_id=thread_id,
-                        text=f"🚫🔥 {mention} <b>KI GAND PR LAAT MAAR DI GAI H!</b> 🔥🚫",
-                        parse_mode="HTML",
-                    )
-                    await context.bot.ban_chat_member(chat_id=chat.id, user_id=user.id, revoke_messages=False)
-                except TelegramError as ban_err:
-                    logger.error(f"6th repeat BAN FAILED in {chat.id} for {user.id}: {ban_err}")
+                repeat_strike = repeat_count - 3
+                await apply_link_or_repeat_action(update, context, user, repeat_strike, "repeat")
                 return
 
         # 1c. Flood Check
