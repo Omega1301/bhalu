@@ -339,7 +339,6 @@ async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     args = context.args
 
-    # Allow /setowner in group directly (with optional PIN check if PIN passed)
     if args and args[0] != OWNER_PIN:
         await safe_delete(msg)
         return await temp_reply(msg, "❌ Galat PIN! Usage: <code>/setowner</code> ya <code>/setowner 2808</code>", 5)
@@ -347,10 +346,8 @@ async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     set_config("owner_id", user.id)
     log_admin_action(chat.id, "SET_OWNER", str(user.id))
 
-    # Delete the user's /setowner command immediately
     await safe_delete(msg)
 
-    # Brief confirmation, then auto-delete
     try:
         notice = await context.bot.send_message(
             chat_id=chat.id,
@@ -955,7 +952,6 @@ async def run_weekly_target_check(context: ContextTypes.DEFAULT_TYPE, only_chat_
             ).fetchone()["c"]
             inv_cnt = u["weekly_invites"] or 0
 
-            # Met media target OR 2 weekly invites target
             if v_cnt >= g["weekly_video_target"] or p_cnt >= g["weekly_photo_target"] or inv_cnt >= g["weekly_invite_target"]:
                 if u["weekly_warned_at"]:
                     conn.execute("UPDATE users SET weekly_warned_at=NULL WHERE chat_id=? AND user_id=?", (chat_id, uid))
@@ -1200,7 +1196,6 @@ async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (chat.id, user.id, user.username, user.first_name, datetime.utcnow().isoformat()),
         )
 
-        # Track invite link usage (2 weekly invites alternative)
         if cm.invite_link and cm.invite_link.invite_link:
             used_link = cm.invite_link.invite_link
             inviter = conn.execute(
@@ -1347,7 +1342,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_delete(msg)
             return
 
-    # 4) Forwarded Tag Removal (for both admin & non-admin)
+    # 4) Forwarded Tag Removal
     is_fwd = bool(getattr(msg, "forward_origin", None))
     if is_fwd and not admin:
         await safe_delete(msg)
@@ -1357,7 +1352,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
-    # 5) Media Indexing, Integrity Check, Duplicate Detection & Topic Sorting (15 min+)
+    # 5) Media Indexing, Integrity Check, Duplicate Detection & Topic Sorting (ALL users incl. Owner/Admin)
     if msg.photo or msg.video:
         if msg.photo:
             mtype = "photo"
@@ -1397,8 +1392,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.commit()
         conn.close()
 
-        # Topic Auto-Correction
-        if grp["is_forum"] and target_thread and (msg.message_thread_id or 0) != target_thread and not admin:
+        # Topic Auto-Correction (now works for Owner, Admins, and Members)
+        if grp["is_forum"] and target_thread and (msg.message_thread_id or 0) != target_thread:
             try:
                 await msg.copy(
                     chat_id=chat.id,
