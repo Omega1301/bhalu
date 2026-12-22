@@ -3,9 +3,8 @@ import re
 import sqlite3
 import logging
 import asyncio
-import hashlib
+import random
 from datetime import datetime, timedelta, time
-from urllib.parse import quote
 from aiohttp import web
 
 from telegram import (
@@ -14,7 +13,6 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
-    LinkPreviewOptions,
 )
 from telegram.constants import ParseMode, ChatMemberStatus, ChatType
 from telegram.ext import (
@@ -33,19 +31,20 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 DB_PATH = os.getenv("DB_PATH", "bhalu.db")
 OWNER_PIN = "2808"
+ENV_OWNER_ID = os.getenv("OWNER_ID", "").strip()
 LONG_VIDEO_SECONDS = 900  # 15 minutes
 
-DEMON_PROMPTS = [
-    "ancient Indian mythology demon Mahishasura epic dark fantasy art dramatic lighting",
-    "mythological demon Rakshasa fierce glowing eyes cinematic dark fantasy illustration",
-    "Japanese oni demon traditional dark fantasy art atmospheric mist",
-    "ancient Babylonian demon Pazuzu stone temple dark fantasy digital art",
-    "Norse mythology giant Surtr fire demon epic fantasy illustration",
-    "Greek mythology titan Typhon stormy sky dark fantasy concept art",
-    "mythological demon king Ravana ten heads dark regal fantasy art",
-    "ancient shadow demon Asura glowing red aura epic digital painting",
-    "mythological underworld demon Cerberus dark fantasy cinematic art",
-    "ancient dragon demon Leviathan stormy ocean dark fantasy art",
+WELCOME_MESSAGES = [
+    "🔥 Swagat hai {name} in {group}! Enjoy karo!",
+    "🎉 Welcome {name}! {group} mein aakar acha laga!",
+    "🚀 Entry maar di {name} ne! Welcome to {group}!",
+    "👑 SWAGAT H {name} {group} ME! Be chill & share videos!",
+]
+
+EXIT_MESSAGES = [
+    "🚪 {name} left {group}. Bye!",
+    "🏃 {name} {group} chhod kar chala gaya.",
+    "👋 Goodbye {name} from {group}!",
 ]
 
 logging.basicConfig(
@@ -55,7 +54,6 @@ logging.basicConfig(
 logger = logging.getLogger("BHALU")
 
 FLOOD_TRACKER = {}
-PENDING_VERIFICATION = {}
 LAST_ACTIVITY = {"start_time": datetime.utcnow(), "updates": 0}
 
 LINK_RE = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", re.IGNORECASE)
@@ -92,7 +90,7 @@ def init_db():
         topic_videos INTEGER,
         topic_long_videos INTEGER,
         topic_links INTEGER,
-        dm_target INTEGER DEFAULT 0,
+        dm_slot INTEGER DEFAULT 0,
         silent_mode INTEGER DEFAULT 0,
         lockdown INTEGER DEFAULT 0,
         spam_prot INTEGER DEFAULT 1,
@@ -100,20 +98,15 @@ def init_db():
         flood_prot INTEGER DEFAULT 1,
         anti_bot INTEGER DEFAULT 1,
         anti_scam INTEGER DEFAULT 1,
-        media_prot INTEGER DEFAULT 0,
-        forward_prot INTEGER DEFAULT 1,
-        link_preview INTEGER DEFAULT 0,
-        verify_new INTEGER DEFAULT 0,
-        auto_approve_join INTEGER DEFAULT 1,
         auto_delete_sec INTEGER DEFAULT 0,
         caption_removal INTEGER DEFAULT 1,
-        forwarded_tag_removal INTEGER DEFAULT 1,
-        welcome_text TEXT DEFAULT 'Welcome {name} to {group}!',
-        goodbye_text TEXT DEFAULT '{name} left {group}.',
+        welcome_text TEXT DEFAULT '',
+        goodbye_text TEXT DEFAULT '',
         rules_text TEXT DEFAULT '1. Respect everyone.\n2. No spam or unwanted links.\n3. Post media in correct topics.',
         keywords TEXT DEFAULT '',
         weekly_video_target INTEGER DEFAULT 7,
         weekly_photo_target INTEGER DEFAULT 10,
+        weekly_invite_target INTEGER DEFAULT 2,
         grace_days INTEGER DEFAULT 2,
         target_enforced INTEGER DEFAULT 1,
         created_at TEXT
@@ -129,6 +122,8 @@ def init_db():
         warnings INTEGER DEFAULT 0,
         banned INTEGER DEFAULT 0,
         agreed_rules INTEGER DEFAULT 0,
+        invite_link TEXT,
+        weekly_invites INTEGER DEFAULT 0,
         weekly_warned_at TEXT,
         joined_at TEXT,
         PRIMARY KEY (chat_id, user_id)
@@ -206,6 +201,8 @@ def set_config(key, value):
 
 
 def get_owner_id():
+    if ENV_OWNER_ID.isdigit() and int(ENV_OWNER_ID) > 0:
+        return int(ENV_OWNER_ID)
     val = get_config("owner_id")
     return int(val) if val else None
 
@@ -295,18 +292,28 @@ async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: 
         return False
 
 
+async def safe_delete(message: Message):
+    if not message:
+        return
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def auto_delete_later(bot, chat_id: int, message_id: int, delay: int):
+    await asyncio.sleep(delay)
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
+
+
 async def temp_reply(message: Message, text: str, seconds: int = 8):
     try:
         sent = await message.reply_text(text, parse_mode=ParseMode.HTML)
         await asyncio.sleep(seconds)
         await sent.delete()
-    except Exception:
-        pass
-
-
-async def safe_delete(message: Message):
-    try:
-        await message.delete()
     except Exception:
         pass
 
@@ -318,90 +325,76 @@ def make_message_link(chat_id: int, message_id: int):
     return None
 
 
-def daily_demon_url():
-    day_seed = datetime.utcnow().strftime("%Y%m%d")
-    idx = int(hashlib.md5(day_seed.encode()).hexdigest(), 16) % len(DEMON_PROMPTS)
-    prompt = quote(DEMON_PROMPTS[idx])
-    return f"https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1024&seed={day_seed}&nologo=true"
-
-
-async def send_demon_photo(context: ContextTypes.DEFAULT_TYPE, chat_id: int, caption_extra: str = ""):
-    url = daily_demon_url()
-    caption = f"👹 <b>BHALU Daily Mythology Demon</b> ({datetime.utcnow().strftime('%d %b %Y')})"
-    if caption_extra:
-        caption += f"\n{caption_extra}"
-    try:
-        await context.bot.send_photo(chat_id=chat_id, photo=url, caption=caption, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        logger.warning(f"Demon photo failed for {chat_id}: {e}")
+def mention_user(user_id: int, first_name: str, username: str = None):
+    if username:
+        return f"@{username}"
+    return f"<a href='tg://user?id={user_id}'>{first_name or 'Member'}</a>"
 
 
 # ================= SETUP & OWNER COMMANDS =================
 async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Set owner in group or DM, then immediately remove the command & confirmation."""
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
     args = context.args
-    if not args or args[0] != OWNER_PIN:
-        await safe_delete(update.message)
-        return await temp_reply(update.message, "❌ Galat PIN! Usage: <code>/setowner 2808</code>")
-    user_id = update.effective_user.id
-    set_config("owner_id", user_id)
-    await safe_delete(update.message)
-    await temp_reply(update.message, f"✅ <b>{update.effective_user.first_name}</b> ab BHALU ka Owner set ho gaya hai!", 10)
-    log_admin_action(update.effective_chat.id, "SET_OWNER", str(user_id))
+
+    # Allow /setowner in group directly (with optional PIN check if PIN passed)
+    if args and args[0] != OWNER_PIN:
+        await safe_delete(msg)
+        return await temp_reply(msg, "❌ Galat PIN! Usage: <code>/setowner</code> ya <code>/setowner 2808</code>", 5)
+
+    set_config("owner_id", user.id)
+    log_admin_action(chat.id, "SET_OWNER", str(user.id))
+
+    # Delete the user's /setowner command immediately
+    await safe_delete(msg)
+
+    # Brief confirmation, then auto-delete
+    try:
+        notice = await context.bot.send_message(
+            chat_id=chat.id,
+            message_thread_id=msg.message_thread_id if msg else None,
+            text=f"✅ <b>{user.first_name}</b> Owner set ho gaya! Ab <code>/start</code> bhejo.",
+            parse_mode=ParseMode.HTML,
+        )
+        asyncio.create_task(auto_delete_later(context.bot, chat.id, notice.message_id, 4))
+    except Exception:
+        pass
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
-    args = context.args
+    msg = update.effective_message
 
     if chat.type == ChatType.PRIVATE:
-        await send_demon_photo(
-            context,
-            chat.id,
-            "Welcome bhai! Mujhe group mein add karke admin banao aur wahan <code>/start</code> bhejo.\n"
-            "DM se 2 groups mein media bhejne ke liye dono groups mein <code>/setdmtarget</code> bhej dena.",
+        await msg.reply_text(
+            "🐻 <b>BHALU Bot Ready!</b>\n"
+            "• Group mein add karke admin banao.\n"
+            "• Group mein <code>/setowner</code> bhejo (command auto-delete ho jayegi), phir <code>/start</code> bhejo.\n"
+            "• DM se 2 groups mein media bhejne ke liye groups mein <code>/setgroup1</code> aur <code>/setgroup2</code> bhejo.\n"
+            "• Commands ke liye <code>/help</code> bhejo.",
+            parse_mode=ParseMode.HTML,
         )
+        return
+
+    if not await is_admin(update, context):
         return
 
     ensure_group(chat)
-    if args and args[0].lower() == "scan":
-        if not await is_admin(update, context):
-            return
-        await safe_delete(update.message)
-        await temp_reply(
-            update.message,
-            "🔍 <b>Media Scan Note:</b> Telegram Bot API limits bots from reading old history before joining. "
-            "Ab se har naya/forwarded media automatically index, duplicate-check aur track hoga!",
-            10,
-        )
-        return
+    await safe_delete(msg)
 
-    if getattr(chat, "is_forum", False):
-        await auto_setup_topics(context, chat.id)
-
-    await safe_delete(update.message)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📂 Use existing topics", callback_data="setup_existing")],
+        [InlineKeyboardButton("✨ Create new topics", callback_data="setup_create")],
+        [InlineKeyboardButton("⏭ Skip", callback_data="setup_skip")],
+    ])
     await chat.send_message(
-        f"✅ <b>BHALU Ready in {chat.title}</b>\n"
-        f"• Type: {'Forum' if getattr(chat, 'is_forum', False) else 'Normal Group'}\n"
-        f"• Security: Link, Spam, Flood, Forward, Edited & Anti-Scam ON\n"
-        f"• Long Video Limit: 15 min+\n"
-        f"• Commands ke liye <code>/help</code> bhejo.",
+        f"🐻 <b>BHALU Setup — {chat.title}</b>\n\n"
+        f"Topics ka setup kaise karna hai? Neeche se choose karo:",
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML,
     )
-
-
-async def auto_setup_topics(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    grp = get_group(chat_id)
-    if not grp:
-        return
-    needed = [("topic_pics", "Pics"), ("topic_videos", "Videos"), ("topic_long_videos", "Long Videos")]
-    for field, title in needed:
-        if grp.get(field):
-            continue
-        try:
-            topic = await context.bot.create_forum_topic(chat_id=chat_id, name=title)
-            update_group(chat_id, **{field: topic.message_thread_id})
-        except Exception as e:
-            logger.info(f"Topic create skipped for {title}: {e}")
 
 
 async def cmd_settopic(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -425,17 +418,88 @@ async def cmd_settopic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await temp_reply(update.message, f"✅ Current topic mapped to <b>{kind}</b> (ID: {thread_id})")
 
 
-async def cmd_setdmtarget(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_setpics(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update, context):
         return
-    grp = ensure_group(update.effective_chat)
-    new_val = 0 if grp.get("dm_target") else 1
-    update_group(update.effective_chat.id, dm_target=new_val)
+    thread_id = update.message.message_thread_id or 0
+    ensure_group(update.effective_chat)
+    update_group(update.effective_chat.id, topic_pics=thread_id)
     await safe_delete(update.message)
-    await temp_reply(
-        update.message,
-        f"📤 DM Auto-Send Target: <b>{'ON' if new_val else 'OFF'}</b>\n"
-        f"(Owner jab BHALU ko DM mein photo/video bhejega toh yahan automatically aayega)",
+    await temp_reply(update.message, f"✅ <b>Pics</b> topic set (ID: {thread_id})")
+
+
+async def cmd_setvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return
+    thread_id = update.message.message_thread_id or 0
+    ensure_group(update.effective_chat)
+    update_group(update.effective_chat.id, topic_videos=thread_id)
+    await safe_delete(update.message)
+    await temp_reply(update.message, f"✅ <b>Videos</b> topic set (ID: {thread_id})")
+
+
+async def cmd_setlongvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return
+    thread_id = update.message.message_thread_id or 0
+    ensure_group(update.effective_chat)
+    update_group(update.effective_chat.id, topic_long_videos=thread_id)
+    await safe_delete(update.message)
+    await temp_reply(update.message, f"✅ <b>Long Videos (15m+)</b> topic set (ID: {thread_id})")
+
+
+async def cmd_setgroup1(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return
+    ensure_group(update.effective_chat)
+    update_group(update.effective_chat.id, dm_slot=1)
+    await safe_delete(update.message)
+    await temp_reply(update.message, "✅ Ye group ab <b>Group 1</b> (Owner DM Auto-Send) set ho gaya!")
+
+
+async def cmd_setgroup2(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return
+    ensure_group(update.effective_chat)
+    update_group(update.effective_chat.id, dm_slot=2)
+    await safe_delete(update.message)
+    await temp_reply(update.message, "✅ Ye group ab <b>Group 2</b> (Owner DM Auto-Send) set ho gaya!")
+
+
+async def cmd_myinvite(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Generates and returns a personal invite link for the member."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type == ChatType.PRIVATE:
+        return
+    conn = db_conn()
+    row = conn.execute("SELECT invite_link, weekly_invites FROM users WHERE chat_id=? AND user_id=?", (chat.id, user.id)).fetchone()
+    if row and row["invite_link"]:
+        link = row["invite_link"]
+        cnt = row["weekly_invites"]
+        conn.close()
+    else:
+        try:
+            inv = await context.bot.create_chat_invite_link(
+                chat_id=chat.id,
+                name=f"BHALU_{user.id}",
+            )
+            link = inv.invite_link
+            conn.execute(
+                "INSERT OR IGNORE INTO users (chat_id, user_id, username, first_name, joined_at) VALUES (?, ?, ?, ?, ?)",
+                (chat.id, user.id, user.username, user.first_name, datetime.utcnow().isoformat()),
+            )
+            conn.execute("UPDATE users SET invite_link=? WHERE chat_id=? AND user_id=?", (link, chat.id, user.id))
+            conn.commit()
+            cnt = 0
+        except Exception as e:
+            conn.close()
+            return await temp_reply(update.message, f"❌ Invite link error: {e}")
+        conn.close()
+    await update.message.reply_text(
+        f"🔗 <b>{user.first_name} ka Personal Invite Link:</b>\n{link}\n"
+        f"Is hafte add kiye members: <b>{cnt}/2</b>",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -452,7 +516,6 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
         [
             InlineKeyboardButton("💾 DB & Reports", callback_data="help_db"),
-            InlineKeyboardButton("👹 Demon Pic", callback_data="help_demon"),
         ],
     ]
     await update.message.reply_text(
@@ -470,7 +533,7 @@ def dashboard_keyboard(grp):
         ],
         [
             InlineKeyboardButton(f"Flood: {'ON' if grp['flood_prot'] else 'OFF'}", callback_data="tog_flood_prot"),
-            InlineKeyboardButton(f"Forward: {'ON' if grp['forward_prot'] else 'OFF'}", callback_data="tog_forward_prot"),
+            InlineKeyboardButton(f"Anti-Scam: {'ON' if grp['anti_scam'] else 'OFF'}", callback_data="tog_anti_scam"),
         ],
         [
             InlineKeyboardButton(f"Silent: {'ON' if grp['silent_mode'] else 'OFF'}", callback_data="tog_silent_mode"),
@@ -478,14 +541,6 @@ def dashboard_keyboard(grp):
         ],
         [
             InlineKeyboardButton(f"No Caption: {'ON' if grp['caption_removal'] else 'OFF'}", callback_data="tog_caption_removal"),
-            InlineKeyboardButton(f"No Fwd Tag: {'ON' if grp['forwarded_tag_removal'] else 'OFF'}", callback_data="tog_forwarded_tag_removal"),
-        ],
-        [
-            InlineKeyboardButton(f"Auto-Join: {'ON' if grp['auto_approve_join'] else 'OFF'}", callback_data="tog_auto_approve_join"),
-            InlineKeyboardButton(f"Verify New: {'ON' if grp['verify_new'] else 'OFF'}", callback_data="tog_verify_new"),
-        ],
-        [
-            InlineKeyboardButton(f"Link Preview: {'ON' if grp['link_preview'] else 'OFF'}", callback_data="tog_link_preview"),
             InlineKeyboardButton(f"Weekly Target: {'ON' if grp['target_enforced'] else 'OFF'}", callback_data="tog_target_enforced"),
         ],
     ])
@@ -504,61 +559,89 @@ async def cmd_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data
     chat = query.message.chat
+
+    if data.startswith("setup_"):
+        if not await is_admin(update, context, query.from_user.id):
+            return await query.answer("Sirf Admin use kar sakta hai!", show_alert=True)
+        await query.answer()
+        ensure_group(chat)
+        if data == "setup_existing":
+            await query.edit_message_text(
+                "📂 <b>Use Existing Topics</b>\n"
+                "Ab apne topics ke andar jaakar ye commands bhejo:\n"
+                "• <code>/setpics</code> — Pics topic mein\n"
+                "• <code>/setvideos</code> — Videos topic mein\n"
+                "• <code>/setlongvideos</code> — Long Videos (15m+) topic mein",
+                parse_mode=ParseMode.HTML,
+            )
+        elif data == "setup_create":
+            if not getattr(chat, "is_forum", False):
+                return await query.edit_message_text("⚠️ Is group mein Topics ON nahi hain!")
+            created = []
+            for field, title in [("topic_pics", "Pics"), ("topic_videos", "Videos"), ("topic_long_videos", "Long Videos")]:
+                try:
+                    topic = await context.bot.create_forum_topic(chat_id=chat.id, name=title)
+                    update_group(chat.id, **{field: topic.message_thread_id})
+                    created.append(f"✅ {title}")
+                except Exception as e:
+                    created.append(f"❌ {title}: {e}")
+            await query.edit_message_text("✨ <b>Topics Created:</b>\n" + "\n".join(created), parse_mode=ParseMode.HTML)
+        else:
+            await query.edit_message_text("⏭ <b>Topic setup skipped!</b> Moderation aur baaki features active hain.", parse_mode=ParseMode.HTML)
+        return
+
+    await query.answer()
 
     if data.startswith("help_"):
         texts = {
             "help_sec": (
                 "🛡 <b>Security & Moderation</b>\n"
                 "/dashboard - Settings toggle\n"
-                "/lockdown - Emergency lockdown toggle\n"
-                "/silent - Silent mode toggle\n"
-                "/warn (reply) - Warning dena\n"
+                "/lockdown - Emergency lockdown\n"
+                "/silent - Silent mode\n"
+                "/warn (reply) - Warning (3 par ban)\n"
                 "/ban (reply) - Ban karna\n"
-                "/rules - Group rules + Agree button\n"
+                "/rules - Group rules\n"
                 "/setwelcome &lt;text&gt; | /setgoodbye &lt;text&gt;\n"
                 "/addkeyword &lt;word&gt; | /autodelete &lt;sec&gt;\n"
                 "/logs - Admin activity logs\n"
-                "/stats - User statistics"
+                "/stats - User stats"
             ),
             "help_media": (
                 "📁 <b>Media Management</b>\n"
-                "/settopic pics|videos|long_videos|links\n"
-                "/setdmtarget - Owner DM auto-send group toggle\n"
+                "/setpics | /setvideos | /setlongvideos\n"
+                "/setgroup1 | /setgroup2 (Owner DM auto-send)\n"
                 "/transfer &lt;target_chat_id&gt; (reply media)\n"
                 "/search &lt;query/type/YYYY-MM-DD&gt;\n"
                 "/mediastats - Media stats\n"
                 "/ownerstats - Owner upload stats\n"
-                "/dupscan - Duplicate media scan\n"
-                "Long Video: 15 min ya zyada"
+                "/dupscan - Duplicate scan & delete"
             ),
             "help_contrib": (
-                "🏆 <b>Member Contribution</b>\n"
-                "Weekly Target: 7 videos or 10 photos\n"
-                "/leaderboard - Weekly top contributors\n"
-                "/targetcheck - Run weekly check now\n"
-                "/reward (reply) - Special video reward mark"
+                "🏆 <b>Weekly Target & Invites</b>\n"
+                "Target: 7 videos / 10 photos OR 2 members invite\n"
+                "/myinvite - Personal invite link\n"
+                "/leaderboard - Top contributors\n"
+                "/targetcheck - Check now\n"
+                "/reward (reply) - Reward mark"
             ),
             "help_sched": (
                 "⏰ <b>Scheduler & Automation</b>\n"
                 "/schedule &lt;chat_id&gt; YYYY-MM-DD HH:MM (reply media)\n"
-                "/skipped - Show skipped/failed posts\n"
+                "/skipped - Failed posts list\n"
                 "/retryskipped - Retry failed uploads"
             ),
             "help_db": (
                 "💾 <b>Reports & Database</b>\n"
-                "Auto Report/Backup/Demon Pic: 3:00 AM IST\n"
-                "/report - Today's group report\n"
-                "/backupdb - Send DB file to DM\n"
-                "/restoredb (reply DB file) - Restore DB\n"
-                "/health - Bot health monitor"
+                "Auto Report & Backup: 3:00 AM IST\n"
+                "/report - Today's report\n"
+                "/backupdb - DB backup to DM\n"
+                "/restoredb (reply DB file)\n"
+                "/health - Bot health"
             ),
         }
-        if data == "help_demon":
-            await send_demon_photo(context, chat.id, "Aaj ka mythology demon photo!")
-            return
         await query.edit_message_text(texts[data], parse_mode=ParseMode.HTML)
         return
 
@@ -583,42 +666,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.commit()
         conn.close()
         await query.answer("Rules agreed! ✅", show_alert=True)
-        return
-
-    if data.startswith("verify_"):
-        uid = int(data.split("_")[1])
-        if query.from_user.id != uid:
-            return await query.answer("Ye button tere liye nahi hai!", show_alert=True)
-        PENDING_VERIFICATION.pop((chat.id, uid), None)
-        try:
-            await context.bot.restrict_chat_member(
-                chat.id,
-                uid,
-                ChatPermissions(
-                    can_send_messages=True,
-                    can_send_photos=True,
-                    can_send_videos=True,
-                    can_send_other_messages=True,
-                ),
-            )
-            await query.edit_message_text(f"✅ {query.from_user.first_name} verified!")
-        except Exception:
-            pass
-
-    if data.startswith("jreq_"):
-        if not await is_admin(update, context, query.from_user.id):
-            return await query.answer("Sirf admin approve/decline kar sakta hai!", show_alert=True)
-        _, action, target_chat_id, uid = data.split("_")
-        target_chat_id, uid = int(target_chat_id), int(uid)
-        try:
-            if action == "ok":
-                await context.bot.approve_chat_join_request(target_chat_id, uid)
-                await query.edit_message_text(f"✅ Join request approved for user {uid}")
-            else:
-                await context.bot.decline_chat_join_request(target_chat_id, uid)
-                await query.edit_message_text(f"❌ Join request declined for user {uid}")
-        except Exception as e:
-            await query.answer(str(e)[:150], show_alert=True)
 
 
 # ================= SECURITY & MODERATION COMMANDS =================
@@ -774,6 +821,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"📊 <b>Stats for {target.first_name}</b>\n"
         f"• Warnings: {u['warnings'] if u else 0}\n"
+        f"• Weekly Invites: {u['weekly_invites'] if u else 0}/2\n"
         f"• Photos: {counts.get('photo', 0)}\n"
         f"• Videos: {counts.get('video', 0) + counts.get('long_video', 0)}",
         parse_mode=ParseMode.HTML,
@@ -813,9 +861,9 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             lines.append(f"• [{r['media_type']}] Msg ID: {r['message_id']} ({r['created_at'][:10]})")
     await update.message.reply_text(
-        f"🔎 <b>Search Results</b>\n" + "\n".join(lines),
+        "🔎 <b>Search Results</b>\n" + "\n".join(lines),
         parse_mode=ParseMode.HTML,
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        disable_web_page_preview=True,
     )
 
 
@@ -829,8 +877,7 @@ async def cmd_mediastats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📁 <b>Media Statistics</b>\n"
         f"• Photos: {counts.get('photo', 0)}\n"
         f"• Videos: {counts.get('video', 0)}\n"
-        f"• Long Videos (15m+): {counts.get('long_video', 0)}\n"
-        f"• Links: {counts.get('link', 0)}",
+        f"• Long Videos (15m+): {counts.get('long_video', 0)}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -838,7 +885,7 @@ async def cmd_mediastats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_ownerstats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner_id = get_owner_id()
     if not owner_id:
-        return await temp_reply(update.message, "Owner abhi set nahi hai. <code>/setowner 2808</code> bhejo.")
+        return await temp_reply(update.message, "Owner abhi set nahi hai. <code>/setowner</code> bhejo.")
     chat_id = update.effective_chat.id
     conn = db_conn()
     c = conn.execute("SELECT COUNT(*) c FROM media WHERE chat_id=? AND user_id=?", (chat_id, owner_id)).fetchone()["c"]
@@ -847,19 +894,34 @@ async def cmd_ownerstats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_dupscan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Checks indexed DB media and deletes duplicate messages."""
     if not await is_admin(update, context):
         return
     chat_id = update.effective_chat.id
     conn = db_conn()
-    rows = conn.execute(
-        "SELECT file_unique_id, COUNT(*) c FROM media WHERE chat_id=? AND file_unique_id IS NOT NULL GROUP BY file_unique_id HAVING c > 1",
+    dups = conn.execute(
+        "SELECT id, message_id, file_unique_id FROM media WHERE chat_id=? AND file_unique_id IS NOT NULL ORDER BY id ASC",
         (chat_id,),
     ).fetchall()
+    seen = set()
+    deleted = 0
+    for r in dups:
+        fuid = r["file_unique_id"]
+        if fuid in seen:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=r["message_id"])
+                deleted += 1
+            except Exception:
+                pass
+            conn.execute("DELETE FROM media WHERE id=?", (r["id"],))
+        else:
+            seen.add(fuid)
+    conn.commit()
     conn.close()
-    await update.message.reply_text(f"🧹 Duplicate media groups found: <b>{len(rows)}</b>", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"🧹 Duplicate scan complete! Deleted: <b>{deleted}</b> duplicate media.", parse_mode=ParseMode.HTML)
 
 
-# ================= WEEKLY CONTRIBUTION =================
+# ================= WEEKLY CONTRIBUTION & 4 MSG/MIN REMINDER =================
 async def run_weekly_target_check(context: ContextTypes.DEFAULT_TYPE, only_chat_id: int = None):
     since = (datetime.utcnow() - timedelta(days=7)).isoformat()
     conn = db_conn()
@@ -891,41 +953,78 @@ async def run_weekly_target_check(context: ContextTypes.DEFAULT_TYPE, only_chat_
                 "SELECT COUNT(*) c FROM media WHERE chat_id=? AND user_id=? AND created_at>=? AND media_type='photo'",
                 (chat_id, uid, since),
             ).fetchone()["c"]
+            inv_cnt = u["weekly_invites"] or 0
 
-            if v_cnt >= g["weekly_video_target"] or p_cnt >= g["weekly_photo_target"]:
+            # Met media target OR 2 weekly invites target
+            if v_cnt >= g["weekly_video_target"] or p_cnt >= g["weekly_photo_target"] or inv_cnt >= g["weekly_invite_target"]:
                 if u["weekly_warned_at"]:
                     conn.execute("UPDATE users SET weekly_warned_at=NULL WHERE chat_id=? AND user_id=?", (chat_id, uid))
                 continue
 
-            if u["weekly_warned_at"]:
-                warned_dt = datetime.fromisoformat(u["weekly_warned_at"])
-                if datetime.utcnow() - warned_dt >= timedelta(days=g["grace_days"]):
-                    try:
-                        await context.bot.ban_chat_member(chat_id, uid)
-                        await context.bot.unban_chat_member(chat_id, uid)
-                        inc_daily_stat(chat_id, "leaves")
-                        await context.bot.send_message(
-                            chat_id,
-                            f"🚪 <b>{u['first_name'] or uid}</b> ko weekly target miss karne par grace period ke baad remove kar diya gaya.",
-                            parse_mode=ParseMode.HTML,
-                        )
-                    except Exception:
-                        pass
-            else:
+            if not u["weekly_warned_at"]:
                 conn.execute(
                     "UPDATE users SET weekly_warned_at=? WHERE chat_id=? AND user_id=?",
                     (datetime.utcnow().isoformat(), chat_id, uid),
                 )
+                tag = mention_user(uid, u["first_name"], u["username"])
                 try:
                     await context.bot.send_message(
                         chat_id,
-                        f"⚠️ <b>Weekly Target Warning</b>: {u['first_name'] or uid}\n"
-                        f"Is hafte: {v_cnt}/{g['weekly_video_target']} videos, {p_cnt}/{g['weekly_photo_target']} photos.\n"
-                        f"Agle {g['grace_days']} din mein target complete karo warna auto-remove ho jaoge!",
+                        f"⚠️ {tag} <b>Warning:</b> Is hafte target pura nahi hua "
+                        f"(Videos: {v_cnt}/7, Photos: {p_cnt}/10, Invites: {inv_cnt}/2). "
+                        f"2 din mein pura karo warna group se hta denge!",
                         parse_mode=ParseMode.HTML,
                     )
                 except Exception:
                     pass
+    conn.commit()
+    conn.close()
+
+
+async def job_reminder_4_per_min(context: ContextTypes.DEFAULT_TYPE):
+    """For users warned >= 2 days ago without completing target, tag them in group 4x/min."""
+    since = (datetime.utcnow() - timedelta(days=7)).isoformat()
+    conn = db_conn()
+    groups = conn.execute("SELECT * FROM groups WHERE target_enforced=1").fetchall()
+    owner_id = get_owner_id()
+
+    for g in groups:
+        chat_id = g["chat_id"]
+        users = conn.execute(
+            "SELECT * FROM users WHERE chat_id=? AND banned=0 AND weekly_warned_at IS NOT NULL",
+            (chat_id,),
+        ).fetchall()
+        for u in users:
+            uid = u["user_id"]
+            if uid == owner_id:
+                continue
+            warned_dt = datetime.fromisoformat(u["weekly_warned_at"])
+            if datetime.utcnow() - warned_dt < timedelta(days=g["grace_days"]):
+                continue
+
+            v_cnt = conn.execute(
+                "SELECT COUNT(*) c FROM media WHERE chat_id=? AND user_id=? AND created_at>=? AND media_type IN ('video','long_video')",
+                (chat_id, uid, since),
+            ).fetchone()["c"]
+            p_cnt = conn.execute(
+                "SELECT COUNT(*) c FROM media WHERE chat_id=? AND user_id=? AND created_at>=? AND media_type='photo'",
+                (chat_id, uid, since),
+            ).fetchone()["c"]
+            inv_cnt = u["weekly_invites"] or 0
+
+            if v_cnt >= g["weekly_video_target"] or p_cnt >= g["weekly_photo_target"] or inv_cnt >= g["weekly_invite_target"]:
+                conn.execute("UPDATE users SET weekly_warned_at=NULL WHERE chat_id=? AND user_id=?", (chat_id, uid))
+                continue
+
+            tag = mention_user(uid, u["first_name"], u["username"])
+            try:
+                await context.bot.send_message(
+                    chat_id,
+                    f"{tag} to continue please upload video or add members",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
     conn.commit()
     conn.close()
 
@@ -1093,67 +1192,61 @@ async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
             return
+
         inc_daily_stat(chat.id, "joins")
         conn = db_conn()
         conn.execute(
             "INSERT OR IGNORE INTO users (chat_id, user_id, username, first_name, joined_at) VALUES (?, ?, ?, ?, ?)",
             (chat.id, user.id, user.username, user.first_name, datetime.utcnow().isoformat()),
         )
+
+        # Track invite link usage (2 weekly invites alternative)
+        if cm.invite_link and cm.invite_link.invite_link:
+            used_link = cm.invite_link.invite_link
+            inviter = conn.execute(
+                "SELECT user_id FROM users WHERE chat_id=? AND invite_link=?",
+                (chat.id, used_link),
+            ).fetchone()
+            if inviter:
+                conn.execute(
+                    "UPDATE users SET weekly_invites = COALESCE(weekly_invites, 0) + 1 WHERE chat_id=? AND user_id=?",
+                    (chat.id, inviter["user_id"]),
+                )
         conn.commit()
         conn.close()
 
-        text = grp["welcome_text"].format(name=user.first_name, group=chat.title)
-        if grp["verify_new"]:
-            PENDING_VERIFICATION[(chat.id, user.id)] = True
-            try:
-                await context.bot.restrict_chat_member(chat.id, user.id, ChatPermissions(can_send_messages=False))
-            except Exception:
-                pass
-            kb = [[InlineKeyboardButton("✅ Verify Me", callback_data=f"verify_{user.id}")]]
-            await chat.send_message(text, reply_markup=InlineKeyboardMarkup(kb))
-        else:
-            await chat.send_message(text)
+        template = grp["welcome_text"] or random.choice(WELCOME_MESSAGES)
+        sent = await chat.send_message(template.format(name=user.first_name, group=chat.title))
+        asyncio.create_task(auto_delete_later(context.bot, chat.id, sent.message_id, 900))
 
     elif old_status == ChatMemberStatus.MEMBER and new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
         inc_daily_stat(chat.id, "leaves")
-        await chat.send_message(grp["goodbye_text"].format(name=user.first_name, group=chat.title))
+        template = grp["goodbye_text"] or random.choice(EXIT_MESSAGES)
+        sent = await chat.send_message(template.format(name=user.first_name, group=chat.title))
+        asyncio.create_task(auto_delete_later(context.bot, chat.id, sent.message_id, 900))
 
 
 async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Real users: auto-approve directly (no DM rule book). Bots: leave pending."""
     req = update.chat_join_request
-    grp = ensure_group(req.chat)
-    if grp["auto_approve_join"]:
-        try:
-            await req.approve()
-            inc_daily_stat(req.chat.id, "joins")
-            log_admin_action(req.chat.id, "AUTO_APPROVE_JOIN", str(req.from_user.id))
-        except Exception:
-            pass
-    else:
-        owner_id = get_owner_id()
-        if owner_id:
-            kb = [[
-                InlineKeyboardButton("✅ Approve", callback_data=f"jreq_ok_{req.chat.id}_{req.from_user.id}"),
-                InlineKeyboardButton("❌ Decline", callback_data=f"jreq_no_{req.chat.id}_{req.from_user.id}"),
-            ]]
-            try:
-                await context.bot.send_message(
-                    owner_id,
-                    f"📥 <b>Join Request in {req.chat.title}</b>\nUser: {req.from_user.first_name} ({req.from_user.id})",
-                    reply_markup=InlineKeyboardMarkup(kb),
-                    parse_mode=ParseMode.HTML,
-                )
-            except Exception:
-                pass
+    if req.from_user.is_bot:
+        logger.info(f"Bot join request left pending: {req.from_user.id} in {req.chat.id}")
+        return
+    try:
+        await req.approve()
+        inc_daily_stat(req.chat.id, "joins")
+        log_admin_action(req.chat.id, "AUTO_APPROVE_JOIN", str(req.from_user.id))
+    except Exception as e:
+        logger.warning(f"Join request approve failed: {e}")
 
 
 # ================= CORE MESSAGE & DM ROUTING =================
 async def route_owner_dm_media(msg: Message, context: ContextTypes.DEFAULT_TYPE):
     conn = db_conn()
-    targets = conn.execute("SELECT * FROM groups WHERE dm_target=1").fetchall()
+    targets = conn.execute("SELECT * FROM groups WHERE dm_slot IN (1, 2) ORDER BY dm_slot ASC").fetchall()
     conn.close()
     if not targets:
-        return await msg.reply_text("Koi DM target group set nahi hai. Groups mein <code>/setdmtarget</code> bhejo.", parse_mode=ParseMode.HTML)
+        return await msg.reply_text("Koi group set nahi hai. Groups mein <code>/setgroup1</code> aur <code>/setgroup2</code> bhejo.", parse_mode=ParseMode.HTML)
 
     sent_count = 0
     for g in targets:
@@ -1254,25 +1347,17 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_delete(msg)
             return
 
-    # 4) Media protection
-    has_media = bool(msg.photo or msg.video or msg.document or msg.animation)
-    if grp["media_prot"] and not admin and has_media:
-        await safe_delete(msg)
-        inc_daily_stat(chat.id, "deleted_media")
-        return
-
-    # 5) Forwarded Tag Removal / Copy as BHALU
+    # 4) Forwarded Tag Removal (for both admin & non-admin)
     is_fwd = bool(getattr(msg, "forward_origin", None))
-    if is_fwd and grp["forward_prot"] and not admin:
+    if is_fwd and not admin:
         await safe_delete(msg)
-        if grp["forwarded_tag_removal"]:
-            try:
-                await msg.copy(chat_id=chat.id, caption="" if grp["caption_removal"] else msg.caption)
-            except Exception:
-                pass
+        try:
+            await msg.copy(chat_id=chat.id, caption="" if grp["caption_removal"] else msg.caption)
+        except Exception:
+            pass
         return
 
-    # 6) Media Indexing, Integrity Check, Duplicate Detection & Topic Sorting (15 min+)
+    # 5) Media Indexing, Integrity Check, Duplicate Detection & Topic Sorting (15 min+)
     if msg.photo or msg.video:
         if msg.photo:
             mtype = "photo"
@@ -1312,7 +1397,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.commit()
         conn.close()
 
-        # Automatic Topic Correction
+        # Topic Auto-Correction
         if grp["is_forum"] and target_thread and (msg.message_thread_id or 0) != target_thread and not admin:
             try:
                 await msg.copy(
@@ -1324,10 +1409,29 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-    # Auto-delete timer
-    if grp["auto_delete_sec"] > 0 and not admin:
-        await asyncio.sleep(grp["auto_delete_sec"])
+    # 6) Shift comments inside managed media topics to General with jump link
+    managed_topics = {grp.get("topic_pics"), grp.get("topic_videos"), grp.get("topic_long_videos")}
+    managed_topics.discard(None)
+    if msg.text and grp["is_forum"] and (msg.message_thread_id or 0) in managed_topics:
         await safe_delete(msg)
+        original_url = None
+        if msg.reply_to_message:
+            original_url = make_message_link(chat.id, msg.reply_to_message.message_id)
+        comment_text = f"💬 <b>{user.first_name}:</b> {msg.text}"
+        if original_url:
+            comment_text += f"\n\n<a href='{original_url}'>🎞️ Jump to original media</a>"
+        try:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=comment_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+
+    if grp["auto_delete_sec"] > 0 and not admin:
+        asyncio.create_task(auto_delete_later(context.bot, chat.id, msg.message_id, grp["auto_delete_sec"]))
 
 
 # ================= BACKGROUND JOBS =================
@@ -1351,14 +1455,13 @@ async def job_scheduler_tick(context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
 
-async def job_daily_reports_and_demon(context: ContextTypes.DEFAULT_TYPE):
+async def job_daily_reports_and_backup(context: ContextTypes.DEFAULT_TYPE):
     owner_id = get_owner_id()
     conn = db_conn()
     groups = conn.execute("SELECT chat_id FROM groups").fetchall()
     conn.close()
 
     if owner_id:
-        await send_demon_photo(context, owner_id)
         for g in groups:
             try:
                 await context.bot.send_message(owner_id, build_report_text(g["chat_id"]), parse_mode=ParseMode.HTML)
@@ -1375,9 +1478,6 @@ async def job_daily_reports_and_demon(context: ContextTypes.DEFAULT_TYPE):
                     )
             except Exception:
                 pass
-
-    for g in groups:
-        await send_demon_photo(context, g["chat_id"])
 
 
 async def job_weekly_check(context: ContextTypes.DEFAULT_TYPE):
@@ -1403,8 +1503,9 @@ async def post_init(application: Application):
     jq = application.job_queue
     if jq:
         jq.run_repeating(job_scheduler_tick, interval=60, first=15)
-        jq.run_daily(job_daily_reports_and_demon, time=time(hour=21, minute=30))  # 3:00 AM IST
-        jq.run_daily(job_weekly_check, time=time(hour=21, minute=45), days=(6,))  # Sundays ~3:15 AM IST
+        jq.run_repeating(job_reminder_4_per_min, interval=15, first=30)  # 4 messages per minute
+        jq.run_daily(job_daily_reports_and_backup, time=time(hour=21, minute=30))  # 3:00 AM IST
+        jq.run_daily(job_weekly_check, time=time(hour=21, minute=45), days=(6,))  # Sunday ~3:15 AM IST
 
 
 def main():
@@ -1415,10 +1516,15 @@ def main():
     asyncio.set_event_loop(loop)
     application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
-    application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("setowner", cmd_setowner))
+    application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("settopic", cmd_settopic))
-    application.add_handler(CommandHandler("setdmtarget", cmd_setdmtarget))
+    application.add_handler(CommandHandler("setpics", cmd_setpics))
+    application.add_handler(CommandHandler("setvideos", cmd_setvideos))
+    application.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
+    application.add_handler(CommandHandler("setgroup1", cmd_setgroup1))
+    application.add_handler(CommandHandler("setgroup2", cmd_setgroup2))
+    application.add_handler(CommandHandler("myinvite", cmd_myinvite))
     application.add_handler(CommandHandler("help", cmd_help))
     application.add_handler(CommandHandler("dashboard", cmd_dashboard))
     application.add_handler(CommandHandler("warn", cmd_warn))
