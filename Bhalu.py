@@ -33,6 +33,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 DB_PATH = os.getenv("DB_PATH", "bhalu.db")
 OWNER_PIN = "2808"
+LONG_VIDEO_SECONDS = 900  # 15 minutes
 
 DEMON_PROMPTS = [
     "ancient Indian mythology demon Mahishasura epic dark fantasy art dramatic lighting",
@@ -91,7 +92,6 @@ def init_db():
         topic_videos INTEGER,
         topic_long_videos INTEGER,
         topic_links INTEGER,
-        dump_group_id INTEGER,
         dm_target INTEGER DEFAULT 0,
         silent_mode INTEGER DEFAULT 0,
         lockdown INTEGER DEFAULT 0,
@@ -312,7 +312,6 @@ async def safe_delete(message: Message):
 
 
 def make_message_link(chat_id: int, message_id: int):
-    # Private supergroup link format: https://t.me/c/<id_without_-100>/<message_id>
     cid = str(chat_id)
     if cid.startswith("-100"):
         return f"https://t.me/c/{cid[4:]}/{message_id}"
@@ -384,6 +383,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ <b>BHALU Ready in {chat.title}</b>\n"
         f"• Type: {'Forum' if getattr(chat, 'is_forum', False) else 'Normal Group'}\n"
         f"• Security: Link, Spam, Flood, Forward, Edited & Anti-Scam ON\n"
+        f"• Long Video Limit: 15 min+\n"
         f"• Commands ke liye <code>/help</code> bhejo.",
         parse_mode=ParseMode.HTML,
     )
@@ -426,7 +426,6 @@ async def cmd_settopic(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_setdmtarget(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Toggle this group as a destination when Owner DMs media to BHALU."""
     if not await is_admin(update, context):
         return
     grp = ensure_group(update.effective_chat)
@@ -528,12 +527,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "📁 <b>Media Management</b>\n"
                 "/settopic pics|videos|long_videos|links\n"
                 "/setdmtarget - Owner DM auto-send group toggle\n"
-                "/setdump &lt;chat_id&gt; - Set dump group\n"
                 "/transfer &lt;target_chat_id&gt; (reply media)\n"
                 "/search &lt;query/type/YYYY-MM-DD&gt;\n"
                 "/mediastats - Media stats\n"
                 "/ownerstats - Owner upload stats\n"
-                "/dupscan - Duplicate media scan"
+                "/dupscan - Duplicate media scan\n"
+                "Long Video: 15 min ya zyada"
             ),
             "help_contrib": (
                 "🏆 <b>Member Contribution</b>\n"
@@ -550,6 +549,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
             "help_db": (
                 "💾 <b>Reports & Database</b>\n"
+                "Auto Report/Backup/Demon Pic: 3:00 AM IST\n"
                 "/report - Today's group report\n"
                 "/backupdb - Send DB file to DM\n"
                 "/restoredb (reply DB file) - Restore DB\n"
@@ -781,16 +781,6 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ================= MEDIA MANAGEMENT COMMANDS =================
-async def cmd_setdump(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update, context) or not context.args:
-        return
-    dump_id = int(context.args[0])
-    ensure_group(update.effective_chat)
-    update_group(update.effective_chat.id, dump_group_id=dump_id)
-    await safe_delete(update.message)
-    await temp_reply(update.message, f"✅ Dump group set to <code>{dump_id}</code>")
-
-
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update, context) or not update.message.reply_to_message or not context.args:
         return await temp_reply(update.message, "Reply to media: <code>/transfer &lt;target_chat_id&gt;</code>")
@@ -839,7 +829,7 @@ async def cmd_mediastats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📁 <b>Media Statistics</b>\n"
         f"• Photos: {counts.get('photo', 0)}\n"
         f"• Videos: {counts.get('video', 0)}\n"
-        f"• Long Videos: {counts.get('long_video', 0)}\n"
+        f"• Long Videos (15m+): {counts.get('long_video', 0)}\n"
         f"• Links: {counts.get('link', 0)}",
         parse_mode=ParseMode.HTML,
     )
@@ -907,13 +897,12 @@ async def run_weekly_target_check(context: ContextTypes.DEFAULT_TYPE, only_chat_
                     conn.execute("UPDATE users SET weekly_warned_at=NULL WHERE chat_id=? AND user_id=?", (chat_id, uid))
                 continue
 
-            # Grace period check
             if u["weekly_warned_at"]:
                 warned_dt = datetime.fromisoformat(u["weekly_warned_at"])
                 if datetime.utcnow() - warned_dt >= timedelta(days=g["grace_days"]):
                     try:
                         await context.bot.ban_chat_member(chat_id, uid)
-                        await context.bot.unban_chat_member(chat_id, uid)  # Kick after grace
+                        await context.bot.unban_chat_member(chat_id, uid)
                         inc_daily_stat(chat_id, "leaves")
                         await context.bot.send_message(
                             chat_id,
@@ -1174,7 +1163,7 @@ async def route_owner_dm_media(msg: Message, context: ContextTypes.DEFAULT_TYPE)
                 thread_id = g["topic_pics"]
             elif msg.video:
                 dur = msg.video.duration or 0
-                thread_id = g["topic_long_videos"] if dur >= 180 else g["topic_videos"]
+                thread_id = g["topic_long_videos"] if dur >= LONG_VIDEO_SECONDS else g["topic_videos"]
         try:
             await msg.copy(
                 chat_id=g["chat_id"],
@@ -1214,7 +1203,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not user:
         return
 
-    # Owner DM -> Auto-send to configured groups (e.g., 2 groups)
     if chat.type == ChatType.PRIVATE:
         if is_owner(user.id) and (msg.photo or msg.video or msg.document):
             await route_owner_dm_media(msg, context)
@@ -1284,7 +1272,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
         return
 
-    # 6) Media Indexing, Integrity Check, Duplicate Detection, Dump & Topic Sorting
+    # 6) Media Indexing, Integrity Check, Duplicate Detection & Topic Sorting (15 min+)
     if msg.photo or msg.video:
         if msg.photo:
             mtype = "photo"
@@ -1294,13 +1282,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target_thread = grp.get("topic_pics")
         else:
             dur = msg.video.duration or 0
-            mtype = "long_video" if dur >= 180 else "video"
+            mtype = "long_video" if dur >= LONG_VIDEO_SECONDS else "video"
             fuid = msg.video.file_unique_id
             fid = msg.video.file_id
             fsize = msg.video.file_size or 0
             target_thread = grp.get("topic_long_videos") if mtype == "long_video" else grp.get("topic_videos")
 
-        # Media Integrity Check
         if fsize == 0:
             await safe_delete(msg)
             inc_daily_stat(chat.id, "deleted_media")
@@ -1324,13 +1311,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         conn.commit()
         conn.close()
-
-        # Auto Dump Group forward
-        if grp.get("dump_group_id"):
-            try:
-                await msg.copy(chat_id=grp["dump_group_id"], caption="" if grp["caption_removal"] else msg.caption)
-            except Exception:
-                pass
 
         # Automatic Topic Correction
         if grp["is_forum"] and target_thread and (msg.message_thread_id or 0) != target_thread and not admin:
@@ -1391,7 +1371,7 @@ async def job_daily_reports_and_demon(context: ContextTypes.DEFAULT_TYPE):
                         chat_id=owner_id,
                         document=f,
                         filename=f"bhalu_auto_backup_{datetime.utcnow().strftime('%Y%m%d')}.db",
-                        caption="💾 Daily Auto-Backup",
+                        caption="💾 Daily Auto-Backup (3:00 AM IST)",
                     )
             except Exception:
                 pass
@@ -1423,8 +1403,8 @@ async def post_init(application: Application):
     jq = application.job_queue
     if jq:
         jq.run_repeating(job_scheduler_tick, interval=60, first=15)
-        jq.run_daily(job_daily_reports_and_demon, time=time(hour=4, minute=30))
-        jq.run_daily(job_weekly_check, time=time(hour=5, minute=0), days=(6,))  # Sundays
+        jq.run_daily(job_daily_reports_and_demon, time=time(hour=21, minute=30))  # 3:00 AM IST
+        jq.run_daily(job_weekly_check, time=time(hour=21, minute=45), days=(6,))  # Sundays ~3:15 AM IST
 
 
 def main():
@@ -1450,7 +1430,6 @@ def main():
     application.add_handler(CommandHandler("autodelete", cmd_autodelete))
     application.add_handler(CommandHandler("logs", cmd_logs))
     application.add_handler(CommandHandler("stats", cmd_stats))
-    application.add_handler(CommandHandler("setdump", cmd_setdump))
     application.add_handler(CommandHandler("transfer", cmd_transfer))
     application.add_handler(CommandHandler("search", cmd_search))
     application.add_handler(CommandHandler("mediastats", cmd_mediastats))
