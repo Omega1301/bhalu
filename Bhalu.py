@@ -1411,6 +1411,8 @@ def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN environment variable missing!")
     init_db()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     application.add_handler(CommandHandler("start", cmd_start))
