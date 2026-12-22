@@ -36,6 +36,7 @@ from telegram.error import TelegramError, RetryAfter
 # ==================== CONFIGURATION ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE").strip()
 OWNER_SECRET = os.getenv("OWNER_SECRET", "bhalu123").strip()
+HOTNESS_BOT_ID = int(os.getenv("HOTNESS_BOT_ID", "0") or 0)
 DB_PATH = os.getenv("DB_PATH", "bhalu_bot.db")
 APP_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL", "")
 
@@ -178,6 +179,7 @@ def init_db():
         _add_column_if_missing(cur, "groups", "exit_text TEXT DEFAULT ''")
         _add_column_if_missing(cur, "groups", "last_stats_media_total INTEGER DEFAULT 0")
         _add_column_if_missing(cur, "groups", "last_stats_sent_at INTEGER DEFAULT 0")
+        _add_column_if_missing(cur, "groups", "group_owner_id INTEGER DEFAULT 0")
         cur.execute("UPDATE groups SET is_active = 1 WHERE is_active IS NULL")
 
         cur.execute("""
@@ -379,7 +381,7 @@ def update_group_field(chat_id: int, field: str, value):
         "pics_name", "videos_name", "long_videos_name", "links_name", "captions_name",
         "stats_pics", "stats_videos", "stats_long", "stats_links", "stats_captions",
         "is_active", "rules_text", "welcome_text", "exit_text",
-        "last_stats_media_total", "last_stats_sent_at",
+        "last_stats_media_total", "last_stats_sent_at", "group_owner_id",
     }
     if field not in allowed_fields:
         return
@@ -454,16 +456,23 @@ async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str):
 
 
 async def notify_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode: str = "HTML"):
-    """Us specific group ke Creator/Owner ko DM bhejta hai (fallback: bot owner)."""
+    """Configured group owner ko DM; fallback group creator, then global bot owner."""
     target_id = 0
+    grp = get_group(chat_id) or {}
     try:
-        admins = await context.bot.get_chat_administrators(chat_id)
-        for admin in admins:
-            if admin.status == "creator":
-                target_id = admin.user.id
-                break
-    except TelegramError as e:
-        logger.warning(f"Failed fetching group creator for {chat_id}: {e}")
+        target_id = int(grp.get("group_owner_id") or 0)
+    except (TypeError, ValueError):
+        target_id = 0
+
+    if not target_id:
+        try:
+            admins = await context.bot.get_chat_administrators(chat_id)
+            for admin in admins:
+                if admin.status == "creator":
+                    target_id = admin.user.id
+                    break
+        except TelegramError as e:
+            logger.warning(f"Failed fetching group creator for {chat_id}: {e}")
 
     if not target_id:
         target_id = get_owner_id()
@@ -1179,26 +1188,52 @@ async def auto_stats_background_loop(app: Application):
 
 # ==================== OWNER & GROUP ADMIN COMMANDS ====================
 async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
+    chat = update.effective_chat
+    msg = update.effective_message
+    user = update.effective_user
+    if not chat or not msg or not user:
         return
 
-    if get_owner_id() != 0:
-        await update.message.reply_text("❌ Owner pehle se set hai!")
-        return
-
-    if not context.args or context.args[0] != OWNER_SECRET:
-        await update.message.reply_text(
-            "⚠️ Galat secret code. Usage:\n<code>/setowner &lt;secret&gt;</code>",
+    # Private DM: existing global bot-owner setup remains unchanged.
+    if chat.type == "private":
+        if get_owner_id() != 0:
+            await msg.reply_text("❌ Owner pehle se set hai!")
+            return
+        if not context.args or context.args[0] != OWNER_SECRET:
+            await msg.reply_text(
+                "⚠️ Galat secret code. Usage:\n<code>/setowner &lt;secret&gt;</code>",
+                parse_mode="HTML",
+            )
+            return
+        set_config("owner_id", str(user.id))
+        await msg.reply_text(
+            f"👑 <b>Bot Owner Set Ho Gaya!</b>\nTumhari ID: <code>{user.id}</code>\n"
+            f"Ab saare groups ke updates aur <code>/groups</code> stats tumhare paas hain.",
             parse_mode="HTML",
         )
         return
 
-    uid = update.effective_user.id
-    set_config("owner_id", str(uid))
+    # Group: same secret sets the sender as this group's dedicated owner.
+    if chat.type not in ("group", "supergroup"):
+        return
+    ensure_group(chat.id, chat.title or "Unnamed")
+    grp = get_group(chat.id) or {}
+    if int(grp.get("group_owner_id") or 0):
+        await msg.reply_text("❌ Is group ka owner pehle se set hai.")
+        return
+    if not context.args or context.args[0] != OWNER_SECRET:
+        await msg.reply_text(
+            "⚠️ Galat secret code. Group owner set karne ke liye: <code>/setowner &lt;secret&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
 
-    await update.message.reply_text(
-        f"👑 <b>Owner Set Ho Gaya!</b>\nTumhari ID: <code>{uid}</code>\n"
-        f"Ab saare groups ke updates aur <code>/groups</code> stats tumhare paas hain.",
+    update_group_field(chat.id, "group_owner_id", user.id)
+    await msg.reply_text(
+        f"👑 <b>Group Owner Set Ho Gaya!</b>\n"
+        f"Owner: {user.mention_html()}\nID: <code>{user.id}</code>\n\n"
+        "Ab sirf tum aur Bhalu group mein links bhej sakte ho. Baaki members/admins ke links delete honge, "
+        "link tumhe DM hoga aur sender ko existing warning milegi.",
         parse_mode="HTML",
     )
 
@@ -2592,6 +2627,12 @@ async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAU
     if chat.type not in ("group", "supergroup"):
         return
 
+    # One-time group-owner setup: /setowner <same secret used for bot owner setup>.
+    # This command is intentionally allowed through the non-admin command blocker.
+    command_parts = (msg.text or "").strip().split()
+    if len(command_parts) == 2 and command_parts[0].split("@", 1)[0].lower() == "/setowner" and command_parts[1] == OWNER_SECRET:
+        return
+
     if await is_user_admin(context, chat.id, user.id):
         return
 
@@ -2721,19 +2762,37 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
             return
 
-    # 1. ANTI-SPAM: independent link and repeated-message strike counters.
-    if not sender_is_admin:
-        entities = (msg.entities or []) + (msg.caption_entities or [])
-        has_entity_link = any(e.type in ("url", "text_link") for e in entities)
-        if all_links or has_entity_link or has_external_group_or_bot_link(text_content):
-            await safe_delete(msg)
-            dm_text = "\n".join(all_links) if all_links else text_content.strip()
-            if dm_text:
-                await notify_group_owner(context, chat.id, dm_text, parse_mode=None)
-            link_strike = record_spam_strike(chat.id, user.id, "link")
-            await apply_link_or_repeat_action(update, context, user, link_strike, "link")
-            return
+    # 1. LINK PROTECTION: only this group's owner, Bhalu, and configured Hotness bot are exempt.
+    group_owner_id = int((grp or {}).get("group_owner_id") or 0)
+    hotness_name = (user.username or user.first_name or "").casefold()
+    is_hotness_bot = user.is_bot and (
+        user.id == HOTNESS_BOT_ID or hotness_name == "hotness" or hotness_name.startswith("hotness_")
+    )
+    is_link_allowed = (
+        user.id == context.bot.id
+        or user.id == group_owner_id
+        or is_hotness_bot
+    )
+    entities = (msg.entities or []) + (msg.caption_entities or [])
+    has_entity_link = any(e.type in ("url", "text_link") for e in entities)
+    if not is_link_allowed and (all_links or has_entity_link or has_external_group_or_bot_link(text_content)):
+        dm_text = "\n".join(all_links) if all_links else text_content.strip()
+        sender_label = f"{esc(user.full_name)} (ID: <code>{user.id}</code>)"
+        group_label = esc(chat.title or str(chat.id))
+        await safe_delete(msg)
+        await notify_group_owner(
+            context,
+            chat.id,
+            f"🔗 <b>Blocked link in {group_label}</b>\n"
+            f"👤 Sender: {sender_label}\n\n<code>{esc(dm_text)}</code>",
+            parse_mode="HTML",
+        )
+        link_strike = record_spam_strike(chat.id, user.id, "link")
+        await apply_link_or_repeat_action(update, context, user, link_strike, "link")
+        return
 
+    # 1b. Repeated-message and flood rules remain admin-exempt as before.
+    if not sender_is_admin:
         # Same text/caption: first three occurrences in 24h are allowed; 4th is strike 1.
         clean_txt = text_content.strip().casefold()
         if clean_txt:
@@ -2808,14 +2867,29 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 5. AUTO-SHIFT PLAIN TEXT SENT INSIDE MANAGED MEDIA TOPICS
+    # 5. AUTO-SHIFT COMMENTS FROM MANAGED MEDIA TOPICS TO GENERAL.
+    # When a comment replies to a media message, attach a deep link to that exact
+    # original topic message so Telegram can show its preview and users can open it.
     if msg.text and thread_id in managed_topics:
         await safe_delete(msg)
         try:
+            reply_msg = msg.reply_to_message
+            original_url = None
+            if reply_msg and (reply_msg.photo or reply_msg.video or reply_msg.document or reply_msg.animation):
+                internal_chat_id = str(chat.id)
+                if internal_chat_id.startswith("-100"):
+                    internal_chat_id = internal_chat_id[4:]
+                original_url = f"https://t.me/c/{internal_chat_id}/{reply_msg.message_id}"
+
+            comment_text = f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}"
+            if original_url:
+                comment_text += f"\n\n🎞️ <a href=\"{original_url}\">Original media / topic mein kholein</a>"
+
             await context.bot.send_message(
                 chat_id=chat.id,
-                text=f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}",
+                text=comment_text,
                 parse_mode="HTML",
+                disable_web_page_preview=not bool(original_url),
             )
         except TelegramError as e:
             logger.warning(f"Failed shifting text from topic to General: {e}")
