@@ -300,9 +300,17 @@ def init_db():
 
 # ==================== HELPER FUNCTIONS ====================
 URL_REGEX = re.compile(
-    r"(https?://[^\s]+|www\.[^\s]+|t\.me/[^\s]+|telegram\.me/[^\s]+|telegram\.dog/[^\s]+|\b[a-zA-Z0-9-]+\.(com|in|net|org|co|me|ly|gg|xyz|io|info|biz|tv|app|site|link|club|top|online)\b[^\s]*)",
+    r"(?:"
+    r"(?:https?|ftp)://[^\s<>]+|"
+    r"www\.[^\s<>]+|"
+    r"(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>]+|"
+    r"tg://[^\s<>]+|"
+    # Bare domains (including less common/new TLDs), with optional path/query.
+    r"(?<![\w@])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d{2,5})?(?:[/#?][^\s<>]*)?"
+    r")",
     re.IGNORECASE,
 )
+
 EXTERNAL_TG_REGEX = re.compile(
     r"(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog)/[^\s]+|@[a-zA-Z0-9_]{3,}bot\b",
     re.IGNORECASE,
@@ -429,11 +437,18 @@ async def get_admin_groups_for_user(bot, user_id: int) -> list[dict]:
 
 async def safe_delete(message):
     if not message:
-        return
+        return False
     try:
         await message.delete()
-    except TelegramError:
-        pass
+        return True
+    except TelegramError as e:
+        chat_id = getattr(getattr(message, "chat", None), "id", "unknown")
+        message_id = getattr(message, "message_id", "unknown")
+        logger.warning(
+            f"MESSAGE DELETE FAILED chat={chat_id} message={message_id}: {e}. "
+            "Check that Bhalu is an admin with Delete Messages permission."
+        )
+        return False
 
 
 async def auto_delete_later(bot, chat_id: int, message_id: int, delay: int = 900):
@@ -498,25 +513,41 @@ def extract_urls(text: str):
 
 
 def extract_all_links(msg, text_content: str) -> list[str]:
-    """Message ke text, caption, aur hidden entities se saare links nikalta hai."""
-    found = []
-    # Regex se plain text URLs
-    found.extend(extract_urls(text_content))
-    # Entities se hidden/clickable URLs
-    entities = (msg.entities or []) + (msg.caption_entities or [])
-    for e in entities:
-        if e.type == "text_link" and e.url:
-            found.append(e.url)
-        elif e.type == "url" and text_content:
-            src_text = msg.text if (msg.entities and e in msg.entities) else (msg.caption or text_content)
-            if src_text:
-                found.append(src_text[e.offset : e.offset + e.length])
-    # Duplicates hatao, order maintain rakho
+    """Text, caption, Telegram URL entities, and hidden clickable links."""
+    found = list(extract_urls(text_content or ""))
+    text_entities = getattr(msg, "entities", None) or []
+    caption_entities = getattr(msg, "caption_entities", None) or []
+    for source_text, entities in ((getattr(msg, "text", None) or "", text_entities),
+                                  (getattr(msg, "caption", None) or "", caption_entities)):
+        for entity in entities:
+            entity_type = getattr(entity, "type", "")
+            if entity_type == "text_link":
+                target = getattr(entity, "url", None)
+                if target:
+                    found.append(target)
+            elif entity_type == "url":
+                start = int(getattr(entity, "offset", 0))
+                end = start + int(getattr(entity, "length", 0))
+                candidate = source_text[start:end].strip()
+                if candidate:
+                    found.append(candidate)
     unique = []
+    seen = set()
     for link in found:
-        if link and link not in unique:
+        link = (link or "").strip().rstrip(".,!?;:)]}>")
+        if link and link not in seen:
+            seen.add(link)
             unique.append(link)
     return unique
+
+
+def message_contains_link(msg, text_content: str = "") -> bool:
+    """Detect visible URLs and Telegram's hidden clickable URL entities."""
+    entities = (getattr(msg, "entities", None) or []) + (getattr(msg, "caption_entities", None) or [])
+    if any(getattr(entity, "type", "") in ("url", "text_link") for entity in entities):
+        return True
+    combined = text_content or getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    return bool(extract_all_links(msg, combined) or has_external_group_or_bot_link(combined))
 
 
 def has_external_group_or_bot_link(text: str) -> bool:
@@ -911,8 +942,8 @@ HELP_SECTIONS = {
     ),
     "moderation": (
         "🛡️ <b>Moderation &amp; Rules</b>\n\n"
-        "• Non-admin members aur non-admin bots agar koi <code>/</code> command bhejenge toh delete hogi aur warning milegi.\n"
-        "• Non-admin ka koi bhi link delete hokar Group Owner ke DM me jayega.\n"
+        "• Group mein koi bhi member/admin <code>/</code> command bhejega toh delete hogi aur warning milegi (command par ban nahi).\n"
+        "• Sirf Bhalu links post karega; Group Owner Bhalu ko DM mein link bhejkar group mein post karwa sakta hai.\n"
         "• External Telegram links &amp; repeated messages par auto mute/ban lagta hai.\n"
         "• <code>/setrules &lt;rules&gt;</code> — Join request ke liye DM Rule Book set karein."
     ),
@@ -2618,33 +2649,87 @@ async def auto_db_backup_loop(app: Application):
 
 # ==================== NON-ADMIN COMMAND BLOCKER & PRIVATE DM HANDLER ====================
 async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Delete group slash commands and issue a warning, without command-based bans.
+
+    /setowner is the one setup exception: it is warned/deleted but allowed to
+    continue to cmd_setowner so the group owner can still be configured.
+    """
     msg = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
 
     if not msg or not user or user.id == context.bot.id:
         return
-    if chat.type not in ("group", "supergroup"):
+    if not chat or chat.type not in ("group", "supergroup"):
         return
 
-    # One-time group-owner setup: /setowner <same secret used for bot owner setup>.
-    # This command is intentionally allowed through the non-admin command blocker.
-    command_parts = (msg.text or "").strip().split()
-    if len(command_parts) == 2 and command_parts[0].split("@", 1)[0].lower() == "/setowner" and command_parts[1] == OWNER_SECRET:
-        return
-
-    if await is_user_admin(context, chat.id, user.id):
-        return
+    command_token = ((msg.text or "").strip().split() or [""])[0]
+    command_name = command_token.split("@", 1)[0].lower()
+    is_owner_setup = command_name == "/setowner"
 
     await safe_delete(msg)
-    await issue_warning(update, context, chat.id, user, is_external_link=False)
-    raise ApplicationHandlerStop
 
+    # Command warnings are warning-only. They do not call issue_warning(),
+    # because that function escalates repeat warnings into mutes/bans.
+    mention = user.mention_html()
+    thread_id = msg.message_thread_id
+    try:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            message_thread_id=thread_id,
+            text=f"⚠️🚨 {mention} <b>MT KR LALA NHI TO GAND TOD DI JAYEGI!</b> 🚨⚠️",
+            parse_mode="HTML",
+        )
+    except TelegramError as e:
+        logger.warning(f"Command warning could not be sent in {chat.id}: {e}")
+
+    if is_owner_setup:
+        # Continue to the registered /setowner handler after warning.
+        return
+    raise ApplicationHandlerStop
 
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
     if not msg or not user or user.is_bot:
+        return
+
+    # A group owner can DM a link to Bhalu; Bhalu republishes it into every
+    # active group where that user is configured as the dedicated group owner.
+    dm_text = msg.text or msg.caption or ""
+    dm_links = extract_all_links(msg, dm_text)
+    dm_entities = (msg.entities or []) + (msg.caption_entities or [])
+    if dm_links or any(e.type in ("url", "text_link") for e in dm_entities):
+        with db_ctx() as conn:
+            target_groups = [dict(r) for r in conn.execute(
+                "SELECT * FROM groups WHERE is_active = 1 AND group_owner_id = ? ORDER BY title ASC",
+                (user.id,),
+            ).fetchall()]
+
+        if not target_groups:
+            await msg.reply_text(
+                "⚠️ Is account ko abhi kisi active group ka Group Owner set nahi kiya gaya. "
+                "Pehle group mein <code>/setowner bhalu123</code> complete karein.",
+                parse_mode="HTML",
+            )
+            return
+
+        sent_count = 0
+        for target in target_groups:
+            try:
+                await context.bot.copy_message(
+                    chat_id=target["chat_id"],
+                    from_chat_id=user.id,
+                    message_id=msg.message_id,
+                )
+                sent_count += 1
+            except TelegramError as e:
+                logger.warning(f"DM link relay failed for group {target['chat_id']}: {e}")
+
+        await msg.reply_text(
+            f"✅ Link Bhalu ke through <b>{sent_count}</b> group(s) mein share kar diya.",
+            parse_mode="HTML",
+        )
         return
 
     eligible_groups = await get_admin_groups_for_user(context.bot, user.id)
@@ -2762,29 +2847,21 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
             return
 
-    # 1. LINK PROTECTION: only this group's owner, Bhalu, and configured Hotness bot are exempt.
-    group_owner_id = int((grp or {}).get("group_owner_id") or 0)
-    hotness_name = (user.username or user.first_name or "").casefold()
-    is_hotness_bot = user.is_bot and (
-        user.id == HOTNESS_BOT_ID or hotness_name == "hotness" or hotness_name.startswith("hotness_")
-    )
-    is_link_allowed = (
-        user.id == context.bot.id
-        or user.id == group_owner_id
-        or is_hotness_bot
-    )
-    entities = (msg.entities or []) + (msg.caption_entities or [])
-    has_entity_link = any(e.type in ("url", "text_link") for e in entities)
-    if not is_link_allowed and (all_links or has_entity_link or has_external_group_or_bot_link(text_content)):
+    # 1. LINK PROTECTION: nobody can post links manually; Bhalu's own
+    # Bot API messages are not processed by this user-message handler.
+    has_any_link = message_contains_link(msg, text_content)
+    if has_any_link:
         dm_text = "\n".join(all_links) if all_links else text_content.strip()
         sender_label = f"{esc(user.full_name)} (ID: <code>{user.id}</code>)"
         group_label = esc(chat.title or str(chat.id))
-        await safe_delete(msg)
+        deleted = await safe_delete(msg)
         await notify_group_owner(
             context,
             chat.id,
             f"🔗 <b>Blocked link in {group_label}</b>\n"
-            f"👤 Sender: {sender_label}\n\n<code>{esc(dm_text)}</code>",
+            f"👤 Sender: {sender_label}\n"
+            f"🧹 Deleted: <b>{'Yes' if deleted else 'No, check Bhalu admin permissions'}</b>\n\n"
+            f"<code>{esc(dm_text)}</code>",
             parse_mode="HTML",
         )
         link_strike = record_spam_strike(chat.id, user.id, "link")
