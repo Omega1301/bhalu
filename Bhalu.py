@@ -204,6 +204,7 @@ EXTERNAL_TG_REGEX = re.compile(
 user_timestamps = {}      # (chat_id, user_id) -> [timestamps]
 user_last_texts = {}      # (chat_id, user_id) -> (last_text, repeat_count)
 active_transfers = {}     # chat_id -> {...}
+pending_transfer_confirmations = {}  # user_id -> scanned transfer awaiting confirmation
 awaiting_input = {}       # (chat_id, user_id) -> {"mode": str, ...}
 dm_draft_queues = {}      # user_id -> {"batch_id": int, "count": int}
 
@@ -777,7 +778,9 @@ HELP_SECTIONS = {
         "2. Aakhiri media par reply karke <code>/setend</code> bhejein.\n"
         "3. Destination group me jaakar <code>/transfer</code> chalayein.\n"
         "• <code>/selftransfer</code> — Isi group ke set kiye range ko topics me sort karein; successful original auto-delete hoga.\n"
-        "• <code>/tstatus</code> — Live transfer progress | <code>/stoptransfer</code> — Transfer rokein.\n"
+        "• <code>/tstatus</code> — Kisi bhi waqt manual live status check karein (DM me apne active transfers bhi dikhenge).\n"
+        "• <code>/stoptransfer</code> — Active transfer turant stop request karein (DM se apne transfers, group se us group ka transfer).\n"
+        "• Transfer ke dauran BHALU DM aur destination group ke pinned status message par live progress auto-update hoti rahegi.\n"
         "• <b>DM Scheduler (Group Admins):</b> Bhalu ke DM me <code>/schedule</code> bhejkar media queue karein."
     ),
     "welcome": (
@@ -1515,37 +1518,176 @@ async def _transfer_worker( context_or_app, grp: dict, status_msg_id: int, src_c
 
 
 async def _channel_transfer_worker(bot, user_id: int, target_chat_id: int, source_chat_id: int, start_id: int, end_id: int, status_message_id: int):
+    """Copy only supported media into a channel; text/service messages are discarded."""
     transferred = skipped = 0
     for message_id in range(start_id, end_id + 1):
+        temp = None
         try:
-            await bot.copy_message(chat_id=target_chat_id, from_chat_id=source_chat_id,
-                                   message_id=message_id)
-            transferred += 1
+            # Bot API has no get-message/history method. Forward temporarily to inspect
+            # the message, keep it only when it contains transferable media.
+            temp = await bot.forward_message(chat_id=target_chat_id,
+                                              from_chat_id=source_chat_id,
+                                              message_id=message_id)
+            is_media = bool(
+                temp.photo or temp.video or temp.document or temp.audio or temp.voice
+                or temp.video_note or temp.animation or temp.sticker
+            )
+            if is_media:
+                transferred += 1
+            else:
+                await safe_delete(temp)
+                skipped += 1
         except RetryAfter as e:
             await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
             try:
-                await bot.copy_message(chat_id=target_chat_id, from_chat_id=source_chat_id,
-                                       message_id=message_id)
-                transferred += 1
+                temp = await bot.forward_message(chat_id=target_chat_id,
+                                                  from_chat_id=source_chat_id,
+                                                  message_id=message_id)
+                is_media = bool(
+                    temp.photo or temp.video or temp.document or temp.audio or temp.voice
+                    or temp.video_note or temp.animation or temp.sticker
+                )
+                if is_media:
+                    transferred += 1
+                else:
+                    await safe_delete(temp)
+                    skipped += 1
             except TelegramError as retry_error:
                 skipped += 1
                 logger.warning("Channel transfer retry failed for %s: %s", message_id, retry_error)
         except TelegramError as e:
             skipped += 1
             logger.warning("Channel transfer failed for %s: %s", message_id, e)
+            if temp:
+                await safe_delete(temp)
         await asyncio.sleep(0.15)
         if (message_id - start_id + 1) % 100 == 0:
             try:
                 await bot.send_message(user_id,
-                    f"📢 Channel transfer progress: {transferred} sent, {skipped} skipped.")
+                    f"📢 Channel transfer progress: {transferred} media sent, {skipped} text/deleted/failed skipped.")
             except TelegramError:
                 pass
     try:
         await bot.send_message(user_id,
-            f"✅ <b>Channel Transfer Complete</b>\nSent: <b>{transferred}</b>\nSkipped: <b>{skipped}</b>",
+            f"✅ <b>Channel Transfer Complete</b>\nMedia sent: <b>{transferred}</b>\nText/deleted/failed skipped: <b>{skipped}</b>",
             parse_mode="HTML")
     except TelegramError:
         pass
+
+
+async def _scan_transfer_media(bot, user_id, target_chat_id, source_chat_id, start_id, end_id, target_type):
+    """Temporarily forward each source message to inspect it, then delete the probe."""
+    media_count = 0
+    unavailable = 0
+    for mid in range(start_id, end_id + 1):
+        probe = None
+        try:
+            probe = await bot.forward_message(chat_id=target_chat_id,
+                                              from_chat_id=source_chat_id,
+                                              message_id=mid)
+            if target_type == 'channel':
+                is_media = bool(probe.photo or probe.video or probe.document or probe.audio
+                                or probe.voice or probe.video_note or probe.animation or probe.sticker)
+            else:
+                is_media = bool(probe.photo or probe.video or
+                                (probe.document and (probe.document.mime_type or '').lower().startswith('video/')))
+            if is_media:
+                media_count += 1
+        except RetryAfter as e:
+            await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
+            try:
+                probe = await bot.forward_message(chat_id=target_chat_id,
+                                                  from_chat_id=source_chat_id,
+                                                  message_id=mid)
+                if target_type == 'channel':
+                    is_media = bool(probe.photo or probe.video or probe.document or probe.audio
+                                    or probe.voice or probe.video_note or probe.animation or probe.sticker)
+                else:
+                    is_media = bool(probe.photo or probe.video or
+                                    (probe.document and (probe.document.mime_type or '').lower().startswith('video/')))
+                if is_media:
+                    media_count += 1
+            except TelegramError as err:
+                unavailable += 1
+                logger.warning('Transfer scan could not access message %s: %s', mid, err)
+        except TelegramError as err:
+            unavailable += 1
+            logger.warning('Transfer scan could not access message %s: %s', mid, err)
+        finally:
+            if probe:
+                await safe_delete(probe)
+        await asyncio.sleep(0.08)
+    return media_count, unavailable
+
+
+async def _prepare_transfer_confirmation(bot, user_id, target_chat_id, source_chat_id, start_id, end_id, target_type, target_title, group_record=None, status_chat_id=None):
+    if active_transfers.get(target_chat_id, {}).get('running'):
+        await bot.send_message(user_id, 'Is destination mein pehle se transfer chal raha hai.')
+        return
+    notice = await bot.send_message(user_id,
+        f'🔎 <b>Pre-transfer scan chal raha hai...</b>\nRange: <code>{start_id}–{end_id}</code>\nTemporary forwarded copies turant delete ki ja rahi hain.',
+        parse_mode='HTML')
+    count, unavailable = await _scan_transfer_media(bot, user_id, target_chat_id,
+                                                    source_chat_id, start_id, end_id, target_type)
+    pending_transfer_confirmations[user_id] = {
+        'target_chat_id': target_chat_id, 'source_chat_id': source_chat_id,
+        'start_id': start_id, 'end_id': end_id, 'target_type': target_type,
+        'target_title': target_title, 'group_record': group_record,
+        'status_chat_id': status_chat_id, 'media_count': count,
+        'unavailable': unavailable, 'notice_message_id': notice.message_id,
+    }
+    text = (f'📊 <b>Pre-transfer scan complete</b>\nDestination: <b>{esc(target_title)}</b>\n'
+            f'🖼️ Transferable media found: <b>{count}</b>\n'
+            f'⚠️ Unavailable/deleted messages: <b>{unavailable}</b>\n'
+            f'📝 Text and unsupported files will not be transferred.\n\n'
+            f'Confirm karne par actual transfer shuru hoga.')
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('✅ Confirm Transfer', callback_data='xfer:confirm'),
+                                      InlineKeyboardButton('❌ Cancel', callback_data='xfer:cancel')]])
+    try:
+        await bot.edit_message_text(chat_id=user_id, message_id=notice.message_id,
+                                    text=text, parse_mode='HTML', reply_markup=keyboard)
+    except TelegramError:
+        await bot.send_message(user_id, text, parse_mode='HTML', reply_markup=keyboard)
+
+
+async def on_transfer_confirmation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if query.message.chat.type != 'private':
+        await query.answer('DM only!', show_alert=True)
+        return
+    pending = pending_transfer_confirmations.get(user_id)
+    if not pending:
+        await query.answer('Ye confirmation expire ho chuka hai. /transfer dobara chalayein.', show_alert=True)
+        return
+    if query.data == 'xfer:cancel':
+        pending_transfer_confirmations.pop(user_id, None)
+        await query.answer('Transfer cancelled.')
+        await query.edit_message_text('❌ Transfer cancel kar diya gaya. Koi actual media transfer nahi hua.')
+        return
+    pending_transfer_confirmations.pop(user_id, None)
+    await query.answer('Transfer starting…')
+    target = pending['target_chat_id']
+    source = pending['source_chat_id']
+    start_id, end_id = pending['start_id'], pending['end_id']
+    total = pending['media_count']
+    if pending['target_type'] == 'channel':
+        await query.edit_message_text(f'🚀 Channel transfer start ho raha hai. Scanned media: {total}')
+        asyncio.create_task(_channel_transfer_worker(context.bot, user_id, target, source,
+                                                     start_id, end_id, query.message.message_id))
+        return
+    grp = pending.get('group_record') or get_group(target)
+    if not grp:
+        await query.edit_message_text('Destination group record nahi mila. Transfer start nahi hua.')
+        return
+    active_transfers[target] = {'running': True, 'current': start_id, 'start': start_id,
+        'end': end_id, 'transferred': 0, 'skipped': 0, 'owner_id': user_id,
+        'target_title': pending['target_title'], 'total_media': total, 'media_scanned': 0}
+    status_chat_id = pending.get('status_chat_id') or target
+    status_msg = await context.bot.send_message(status_chat_id,
+        f'🚀 Transfer started. Scanned media: {total}. Live progress yahin update hoga.')
+    _save_transfer_job_db(target, source, start_id, end_id, start_id, 0, 0, status_msg.message_id, 1)
+    asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id, source, start_id, end_id))
 
 
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1603,9 +1745,10 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         start_id = min(state["start_msg_id"], state["end_msg_id"])
         end_id = max(state["start_msg_id"], state["end_msg_id"])
-        await msg.reply_text(f"🚀 Channel transfer start!\nRange: {start_id}–{end_id}. Source messages delete nahi honge.")
-        asyncio.create_task(_channel_transfer_worker(context.bot, user.id, target_chat_id,
-                           state["source_chat_id"], start_id, end_id, msg.message_id))
+        await _prepare_transfer_confirmation(context.bot, user.id, target_chat_id,
+            state["source_chat_id"], start_id, end_id, 'channel',
+            channel.get("title") or str(target_chat_id), group_record=None,
+            status_chat_id=user.id)
         return
 
     if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
@@ -1639,24 +1782,9 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     start_id = min(state["start_msg_id"], state["end_msg_id"])
     end_id = max(state["start_msg_id"], state["end_msg_id"])
 
-    active_transfers[chat.id] = {
-        "running": True,
-        "current": start_id,
-        "start": start_id,
-        "end": end_id,
-        "transferred": 0,
-        "skipped": 0,
-    }
-
-    status_msg = await msg.reply_text(
-        f"🚀 <b>Transfer Started!</b>\n"
-        f"Range: <code>{start_id}</code> se <code>{end_id}</code> tak...\n"
-        f"Live progress ke liye <code>/tstatus</code> bhejein.",
-        parse_mode="HTML",
-    )
-
-    _save_transfer_job_db(chat.id, src_chat_id, start_id, end_id, start_id, 0, 0, status_msg.message_id, 1)
-    asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id, src_chat_id, start_id, end_id))
+    await _prepare_transfer_confirmation(context.bot, user.id, chat.id, src_chat_id,
+        start_id, end_id, 'group', chat.title or str(chat.id), group_record=grp,
+        status_chat_id=chat.id)
 
 
 async def on_transfer_destination_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1682,38 +1810,29 @@ async def on_transfer_destination_callback(update: Update, context: ContextTypes
         return
     start_id = min(state["start_msg_id"], state["end_msg_id"])
     end_id = max(state["start_msg_id"], state["end_msg_id"])
-    await query.answer("Transfer starting…")
+    await query.answer("Pre-scan starting…")
     try:
-        await query.edit_message_text(f"🚀 Transfer start: {esc(target.get('title') or str(target_chat_id))}\nRange: {start_id}–{end_id}")
-    except TelegramError:
-        pass
-    if target.get("target_type") == "channel":
-        try:
-            bot_member = await context.bot.get_chat_member(target_chat_id, context.bot.id)
+        bot_member = await context.bot.get_chat_member(target_chat_id, context.bot.id)
+        if target.get("target_type") == "channel":
             if bot_member.status != "administrator":
                 await context.bot.send_message(user.id, "BHALU ko channel mein admin aur Post Messages permission dein.")
                 return
-        except TelegramError as e:
-            await context.bot.send_message(user.id, f"Channel permission check fail: {esc(e)}")
+        elif bot_member.status not in ("administrator", "creator"):
+            await context.bot.send_message(user.id, "BHALU ko destination group mein admin banayein.")
             return
-        asyncio.create_task(_channel_transfer_worker(context.bot, user.id, target_chat_id,
-                           state["source_chat_id"], start_id, end_id, query.message.message_id))
+    except TelegramError as e:
+        await context.bot.send_message(user.id, f"Destination permission check fail: {esc(e)}")
         return
-    grp = get_group(target_chat_id)
-    if not grp:
-        await context.bot.send_message(user.id, "Destination group record nahi mila. BHALU ko group mein dobara add karein.")
-        return
-    if active_transfers.get(target_chat_id, {}).get("running"):
-        await context.bot.send_message(user.id, "Is destination group mein pehle se transfer chal raha hai.")
-        return
-    active_transfers[target_chat_id] = {"running": True, "current": start_id, "start": start_id,
-                                        "end": end_id, "transferred": 0, "skipped": 0}
-    status_msg = await context.bot.send_message(
-        target_chat_id, f"🚀 Transfer started: {start_id}–{end_id}. Progress yahin update hoga.")
-    _save_transfer_job_db(target_chat_id, state["source_chat_id"], start_id, end_id, start_id, 0, 0,
-                          status_msg.message_id, 1)
-    asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id,
-                       state["source_chat_id"], start_id, end_id))
+    try:
+        await query.edit_message_text("🔎 Destination verify ho gaya. Pre-transfer scan shuru...")
+    except TelegramError:
+        pass
+    grp = get_group(target_chat_id) if target.get("target_type") != "channel" else None
+    await _prepare_transfer_confirmation(context.bot, user.id, target_chat_id,
+        state["source_chat_id"], start_id, end_id,
+        'channel' if target.get("target_type") == "channel" else 'group',
+        target.get("title") or str(target_chat_id), group_record=grp,
+        status_chat_id=(target_chat_id if target.get("target_type") != "channel" else user.id))
 
 
 async def cmd_selftransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1741,7 +1860,8 @@ async def cmd_selftransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     start_id = min(state["start_msg_id"], state["end_msg_id"])
     end_id = max(state["start_msg_id"], state["end_msg_id"])
     active_transfers[chat.id] = {"running": True, "current": start_id, "start": start_id,
-                                 "end": end_id, "transferred": 0, "skipped": 0, "delete_source": True}
+                                 "end": end_id, "transferred": 0, "skipped": 0, "delete_source": True,
+                                 "owner_id": user.id, "target_title": chat.title or str(chat.id)}
     status = await msg.reply_text(
         f"♻️ <b>Self Transfer Started!</b>\nRange: <code>{start_id}</code> se <code>{end_id}</code> tak.\n"
         "Successful media ka original message transfer hote hi delete hoga.", parse_mode="HTML"
@@ -1755,45 +1875,72 @@ async def cmd_tstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.effective_message
 
-    with db_ctx() as conn:
-        state = conn.execute("SELECT * FROM transfer_state WHERE user_id = ?", (user.id,)).fetchone()
-
-    saved_info = "Koi range set nahi hai."
-    if state and state["source_chat_id"]:
-        saved_info = (
-            f"📌 <b>Source Chat:</b> <code>{state['source_chat_id']}</code>\n"
-            f"🔢 <b>Saved Range:</b> <code>{state['start_msg_id']}</code> ➡️ <code>{state['end_msg_id']}</code>"
-        )
+    if chat.type == "private":
+        rows = [
+            (target_id, prog) for target_id, prog in active_transfers.items()
+            if prog.get("running") and prog.get("owner_id", get_owner_id()) == user.id
+        ]
+        if not rows:
+            await msg.reply_text("⚪ Aapka koi active group transfer nahi chal raha.")
+            return
+        parts = ["📊 <b>Live Transfer Status</b>"]
+        for target_id, prog in rows:
+            total = max(1, prog.get("end", 1) - prog.get("start", 1) + 1)
+            processed = min(total, max(0, prog.get("current", prog.get("start", 1)) - prog.get("start", 1) + 1))
+            pct = round(processed / total * 100, 1)
+            bar = "█" * int(pct // 10) + "░" * (10 - int(pct // 10))
+            parts.append(
+                f"\n<b>{esc(prog.get('target_title') or target_id)}</b>\n"
+                f"{bar} <b>{pct}%</b>\n"
+                f"📦 Range messages: {total} | 📍 Current: <code>{prog.get('current')}</code>\n"
+                f"✅ Transferred: <b>{prog.get('transferred', 0)}</b> | ⚠️ Failed/Skipped: <b>{prog.get('skipped', 0)}</b>"
+            )
+        await msg.reply_text("\n".join(parts), parse_mode="HTML")
+        return
 
     prog = active_transfers.get(chat.id)
     if prog and prog.get("running"):
-        total = max(1, prog["end"] - prog["start"] + 1)
-        done = max(0, prog["current"] - prog["start"] + 1)
-        pct = round((done / total) * 100, 1)
+        total = max(1, prog.get("end", 1) - prog.get("start", 1) + 1)
+        processed = min(total, max(0, prog.get("current", prog.get("start", 1)) - prog.get("start", 1) + 1))
+        pct = round((processed / total) * 100, 1)
+        bar = "█" * int(pct // 10) + "░" * (10 - int(pct // 10))
         live_info = (
-            f"🟢 <b>Status:</b> Running ({pct}%)\n"
-            f"📍 <b>Current ID:</b> <code>{prog['current']}</code> / <code>{prog['end']}</code>\n"
-            f"📥 <b>Sorted:</b> {prog['transferred']} | ⏭ <b>Skipped:</b> {prog['skipped']}"
+            f"🟢 <b>Status:</b> Running\n{bar} <b>{pct}%</b>\n"
+            f"📍 <b>Current ID:</b> <code>{prog.get('current')}</code> / <code>{prog.get('end')}</code>\n"
+            f"📥 <b>Transferred:</b> {prog.get('transferred', 0)} | ⚠️ <b>Failed/Skipped:</b> {prog.get('skipped', 0)}"
         )
     else:
         live_info = "⚪ <b>Status:</b> Koi active transfer nahi chal raha."
-
-    await msg.reply_text(
-        f"📊 <b>Transfer Status</b>\n\n{live_info}\n\n{saved_info}",
-        parse_mode="HTML",
-    )
+    await msg.reply_text(f"📊 <b>Transfer Status</b>\n\n{live_info}", parse_mode="HTML")
 
 
 async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
-    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, update.effective_user.id):
+    user = update.effective_user
+    msg = update.effective_message
+
+    if chat.type == "private":
+        targets = [
+            (target_id, prog) for target_id, prog in active_transfers.items()
+            if prog.get("running") and prog.get("owner_id", get_owner_id()) == user.id
+        ]
+        if not targets:
+            await msg.reply_text("⚪ Aapka koi active transfer nahi chal raha.")
+            return
+        for target_id, prog in targets:
+            prog["running"] = False
+            _delete_transfer_job_db(target_id)
+        await msg.reply_text(f"🛑 {len(targets)} active transfer(s) roke ja rahe hain.")
+        return
+
+    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
         return
     if active_transfers.get(chat.id, {}).get("running"):
         active_transfers[chat.id]["running"] = False
         _delete_transfer_job_db(chat.id)
-        await update.effective_message.reply_text("🛑 Transfer roka ja raha hai...")
+        await msg.reply_text("🛑 Transfer roka ja raha hai...")
     else:
-        await update.effective_message.reply_text("Abhi koi active transfer nahi chal raha.")
+        await msg.reply_text("Abhi koi active transfer nahi chal raha.")
 
 
 # ==================== CORE ROUTING & ADMIN PRIORITY DEDUP (NO CAPTIONS, 3 TOPICS ONLY) ====================
@@ -2800,6 +2947,8 @@ async def on_bot_startup(app: Application):
                 "end": job["end_msg_id"],
                 "transferred": job["transferred"],
                 "skipped": job["skipped"],
+                "owner_id": get_owner_id(),
+                "target_title": grp.get("title") or str(target_id),
             }
             asyncio.create_task(
                 _transfer_worker(
@@ -3078,7 +3227,8 @@ async def cmd_dashboard(update, context):
         '🐻 <b>BHALU Dashboard</b>\n\n'
         '🧩 Setup: /start, /setpics, /setvideos, /setlongvideos\n'
         '🛡️ Moderation: /warn, /ban, /unban, /silent\n'
-        '📦 Transfer: /setstart, /setend, /transfer\n'
+        '📦 Transfer: /setstart, /setend, /transfer, /selftransfer\n'
+        '📊 Status: /tstatus or /transferstatus | 🛑 Stop: /stoptransfer\n'
         '📨 Scheduler: /schedule\n'
         '📊 Counts: /setcount\n'
         '📌 Messages: reply + /pin, /unpin, /del\n'
@@ -3310,31 +3460,39 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
     failed_ids = []
     retry_success = 0
     total_items = max(1, end_id - start_id + 1)
-    owner_id = get_owner_id()
+    total_media = active_transfers.get(target, {}).get('total_media')
+    if total_media is None:
+        total_media = total_items
+    media_scanned_ids = set()
+    owner_id = active_transfers.get(target, {}).get("owner_id") or get_owner_id()
     dm_status = None
     last_progress_update = 0.0
 
-    def progress_text(done=False):
+    def progress_text(done=False, stopped=False):
         processed = min(total_items, max(0, (active_transfers.get(target, {}).get('current', start_id) - start_id + 1)))
         if done:
             processed = total_items
-        pct = min(100, round((processed / total_items) * 100))
+        media_scanned = len(media_scanned_ids)
+        pct = 100 if done else (min(100, round((media_scanned / max(1, total_media)) * 100)))
         bar = '█' * (pct // 10) + '░' * (10 - pct // 10)
-        remaining = max(0, total_items - processed)
-        heading = '✅ <b>Transfer Complete</b>' if done else '🚀 <b>Transfer in progress</b>'
+        remaining = max(0, total_media - transferred)
+        heading = ('🛑 <b>Transfer Stopped</b>' if stopped else
+                   '✅ <b>Transfer Complete</b>' if done else '🚀 <b>Transfer in progress</b>')
+        current_id = active_transfers.get(target, {}).get('current', current)
         return (f'{heading}\n{bar} <b>{pct}%</b>\n'
-                f'📦 Messages in range: <b>{total_items}</b>\n'
-                f'✅ Transferred: <b>{transferred}</b>\n'
-                f'⏳ Remaining: <b>{remaining}</b>\n'
+                f'📦 Media found/scanned: <b>{media_scanned}/{total_media}</b>\n'
+                f'📍 Current message ID: <code>{current_id}</code>\n'
+                f'✅ Successfully transferred: <b>{transferred}</b>\n'
+                f'⏳ Media remaining: <b>{remaining}</b>\n'
                 f'⚠️ Failed/Skipped: <b>{skipped}</b>')
 
-    async def update_progress(done=False):
+    async def update_progress(done=False, stopped=False):
         nonlocal last_progress_update
         now_progress = time.monotonic()
         if not done and now_progress - last_progress_update < 1.2:
             return
         last_progress_update = now_progress
-        text = progress_text(done)
+        text = progress_text(done, stopped)
         if status_msg_id:
             try:
                 await bot.edit_message_text(chat_id=target, message_id=status_msg_id,
@@ -3353,6 +3511,11 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
         try:
             temp = await bot.forward_message(chat_id=target, from_chat_id=src_chat_id, message_id=mid)
             await safe_delete(temp)
+            is_transferable = bool(temp.photo or temp.video or
+                (temp.document and (temp.document.mime_type or '').lower().startswith('video/')))
+            if is_transferable and mid not in media_scanned_ids:
+                media_scanned_ids.add(mid)
+                active_transfers.setdefault(target, {})['media_scanned'] = len(media_scanned_ids)
             if temp.photo:
                 f = temp.photo[-1]
                 ok = await route_media_item(bot, grp, 'photo', f.file_unique_id, f.file_id, True, fallback_general=True)
@@ -3446,7 +3609,7 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
             active_transfers.setdefault(target, {})['current'] = end_id
         active_transfers.setdefault(target, {})['transferred'] = transferred
         active_transfers[target]['skipped'] = skipped
-        await update_progress(done=not stopped)
+        await update_progress(done=not stopped, stopped=stopped)
     except Exception as e:
         logger.exception('Transfer worker crashed for %s: %s', target, e)
         try:
@@ -3697,8 +3860,9 @@ async def start_bot():
     app.add_handler(CommandHandler("setend", cmd_setend))
     app.add_handler(CommandHandler("transfer", cmd_transfer))
     app.add_handler(CallbackQueryHandler(on_transfer_destination_callback, pattern="^xfer:select:"))
+    app.add_handler(CallbackQueryHandler(on_transfer_confirmation_callback, pattern="^xfer:(confirm|cancel)$"))
     app.add_handler(CommandHandler("selftransfer", cmd_selftransfer))
-    app.add_handler(CommandHandler("tstatus", cmd_tstatus))
+    app.add_handler(CommandHandler(["tstatus", "transferstatus"], cmd_tstatus))
     app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
 
     app.add_handler(CommandHandler("schedule", cmd_schedule))
