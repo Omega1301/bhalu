@@ -204,9 +204,40 @@ EXTERNAL_TG_REGEX = re.compile(
 user_timestamps = {}      # (chat_id, user_id) -> [timestamps]
 user_last_texts = {}      # (chat_id, user_id) -> (last_text, repeat_count)
 active_transfers = {}     # chat_id -> {...}
-pending_transfer_confirmations = {}  # user_id -> scanned transfer awaiting confirmation
+pending_transfer_confirmations = {}  # user_id -> transfer awaiting confirmation
+emergency_stop_active = False  # owner-controlled global operation kill switch
+
+
+def operations_stopped() -> bool:
+    return bool(emergency_stop_active)
+
+
+async def emergency_block_message(update, text_override=None):
+    msg = getattr(update, "effective_message", None)
+    if msg:
+        try:
+            await msg.reply_text(text_override or "🛑 BHALU Emergency Kill Switch active hai. Saare operations roke hue hain.")
+        except TelegramError:
+            pass
 awaiting_input = {}       # (chat_id, user_id) -> {"mode": str, ...}
 dm_draft_queues = {}      # user_id -> {"batch_id": int, "count": int}
+
+
+async def emergency_operation_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """When emergency stop is active, block every update except owner kill/resume commands."""
+    if not operations_stopped():
+        return
+    msg = update.effective_message
+    if msg and msg.text:
+        command = msg.text.strip().split()[0].split('@')[0].lower()
+        if command in ('/emergencykill', '/emergencyresume'):
+            return
+    if update.callback_query:
+        try:
+            await update.callback_query.answer('🛑 Emergency Kill Switch active hai.', show_alert=True)
+        except TelegramError:
+            pass
+    raise ApplicationHandlerStop
 
 
 def esc(val) -> str:
@@ -1518,141 +1549,100 @@ async def _transfer_worker( context_or_app, grp: dict, status_msg_id: int, src_c
 
 
 async def _channel_transfer_worker(bot, user_id: int, target_chat_id: int, source_chat_id: int, start_id: int, end_id: int, status_message_id: int):
-    """Copy only supported media into a channel; text/service messages are discarded."""
+    """Forward actual media to a channel; emergency kill stops between messages."""
     transferred = skipped = 0
-    for message_id in range(start_id, end_id + 1):
-        temp = None
-        try:
-            # Bot API has no get-message/history method. Forward temporarily to inspect
-            # the message, keep it only when it contains transferable media.
-            temp = await bot.forward_message(chat_id=target_chat_id,
-                                              from_chat_id=source_chat_id,
-                                              message_id=message_id)
-            is_media = bool(
-                temp.photo or temp.video or temp.document or temp.audio or temp.voice
-                or temp.video_note or temp.animation or temp.sticker
-            )
-            if is_media:
-                transferred += 1
-            else:
-                await safe_delete(temp)
-                skipped += 1
-        except RetryAfter as e:
-            await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
+    try:
+        for message_id in range(start_id, end_id + 1):
+            state = active_transfers.get(target_chat_id, {})
+            if operations_stopped() or not state.get('running', False):
+                break
+            state['current'] = message_id
+            temp = None
             try:
                 temp = await bot.forward_message(chat_id=target_chat_id,
                                                   from_chat_id=source_chat_id,
                                                   message_id=message_id)
-                is_media = bool(
-                    temp.photo or temp.video or temp.document or temp.audio or temp.voice
-                    or temp.video_note or temp.animation or temp.sticker
-                )
+                is_media = bool(temp.photo or temp.video or temp.document or temp.audio or temp.voice
+                                or temp.video_note or temp.animation or temp.sticker)
                 if is_media:
                     transferred += 1
                 else:
                     await safe_delete(temp)
                     skipped += 1
-            except TelegramError as retry_error:
+            except RetryAfter as e:
+                await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
+                if operations_stopped() or not active_transfers.get(target_chat_id, {}).get('running', False):
+                    break
+                try:
+                    temp = await bot.forward_message(chat_id=target_chat_id,
+                                                      from_chat_id=source_chat_id,
+                                                      message_id=message_id)
+                    is_media = bool(temp.photo or temp.video or temp.document or temp.audio or temp.voice
+                                    or temp.video_note or temp.animation or temp.sticker)
+                    if is_media:
+                        transferred += 1
+                    else:
+                        await safe_delete(temp)
+                        skipped += 1
+                except TelegramError as retry_error:
+                    skipped += 1
+                    logger.warning("Channel transfer retry failed for %s: %s", message_id, retry_error)
+            except TelegramError as e:
                 skipped += 1
-                logger.warning("Channel transfer retry failed for %s: %s", message_id, retry_error)
-        except TelegramError as e:
-            skipped += 1
-            logger.warning("Channel transfer failed for %s: %s", message_id, e)
-            if temp:
-                await safe_delete(temp)
-        await asyncio.sleep(0.15)
-        if (message_id - start_id + 1) % 100 == 0:
-            try:
-                await bot.send_message(user_id,
-                    f"📢 Channel transfer progress: {transferred} media sent, {skipped} text/deleted/failed skipped.")
-            except TelegramError:
-                pass
-    try:
-        await bot.send_message(user_id,
-            f"✅ <b>Channel Transfer Complete</b>\nMedia sent: <b>{transferred}</b>\nText/deleted/failed skipped: <b>{skipped}</b>",
-            parse_mode="HTML")
-    except TelegramError:
-        pass
-
-
-async def _scan_transfer_media(bot, user_id, target_chat_id, source_chat_id, start_id, end_id, target_type):
-    """Temporarily forward each source message to inspect it, then delete the probe."""
-    media_count = 0
-    unavailable = 0
-    for mid in range(start_id, end_id + 1):
-        probe = None
+                logger.warning("Channel transfer failed for %s: %s", message_id, e)
+                if temp:
+                    await safe_delete(temp)
+            state['transferred'] = transferred
+            state['skipped'] = skipped
+            await asyncio.sleep(0.15)
+            if (message_id - start_id + 1) % 100 == 0:
+                try:
+                    await bot.send_message(user_id,
+                        f"📢 Channel transfer progress: {transferred} media sent, {skipped} skipped.")
+                except TelegramError:
+                    pass
+        stopped = operations_stopped() or not active_transfers.get(target_chat_id, {}).get('running', False)
         try:
-            probe = await bot.forward_message(chat_id=target_chat_id,
-                                              from_chat_id=source_chat_id,
-                                              message_id=mid)
-            if target_type == 'channel':
-                is_media = bool(probe.photo or probe.video or probe.document or probe.audio
-                                or probe.voice or probe.video_note or probe.animation or probe.sticker)
-            else:
-                is_media = bool(probe.photo or probe.video or
-                                (probe.document and (probe.document.mime_type or '').lower().startswith('video/')))
-            if is_media:
-                media_count += 1
-        except RetryAfter as e:
-            await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
-            try:
-                probe = await bot.forward_message(chat_id=target_chat_id,
-                                                  from_chat_id=source_chat_id,
-                                                  message_id=mid)
-                if target_type == 'channel':
-                    is_media = bool(probe.photo or probe.video or probe.document or probe.audio
-                                    or probe.voice or probe.video_note or probe.animation or probe.sticker)
-                else:
-                    is_media = bool(probe.photo or probe.video or
-                                    (probe.document and (probe.document.mime_type or '').lower().startswith('video/')))
-                if is_media:
-                    media_count += 1
-            except TelegramError as err:
-                unavailable += 1
-                logger.warning('Transfer scan could not access message %s: %s', mid, err)
-        except TelegramError as err:
-            unavailable += 1
-            logger.warning('Transfer scan could not access message %s: %s', mid, err)
-        finally:
-            if probe:
-                await safe_delete(probe)
-        await asyncio.sleep(0.08)
-    return media_count, unavailable
+            label = '🛑 Channel transfer stopped' if stopped else '✅ Channel transfer complete'
+            await bot.send_message(user_id,
+                f"{label}\nMedia sent: <b>{transferred}</b>\nText/deleted/failed skipped: <b>{skipped}</b>",
+                parse_mode="HTML")
+        except TelegramError:
+            pass
+    finally:
+        active_transfers.pop(target_chat_id, None)
 
 
 async def _prepare_transfer_confirmation(bot, user_id, target_chat_id, source_chat_id, start_id, end_id, target_type, target_title, group_record=None, status_chat_id=None):
+    """Ask for confirmation without probing/temporarily forwarding any source messages."""
+    if operations_stopped():
+        await bot.send_message(user_id, '🛑 Emergency Kill Switch active hai. Transfer start nahi ho sakta.')
+        return
     if active_transfers.get(target_chat_id, {}).get('running'):
         await bot.send_message(user_id, 'Is destination mein pehle se transfer chal raha hai.')
         return
-    notice = await bot.send_message(user_id,
-        f'🔎 <b>Pre-transfer scan chal raha hai...</b>\nRange: <code>{start_id}–{end_id}</code>\nTemporary forwarded copies turant delete ki ja rahi hain.',
-        parse_mode='HTML')
-    count, unavailable = await _scan_transfer_media(bot, user_id, target_chat_id,
-                                                    source_chat_id, start_id, end_id, target_type)
     pending_transfer_confirmations[user_id] = {
         'target_chat_id': target_chat_id, 'source_chat_id': source_chat_id,
         'start_id': start_id, 'end_id': end_id, 'target_type': target_type,
         'target_title': target_title, 'group_record': group_record,
-        'status_chat_id': status_chat_id, 'media_count': count,
-        'unavailable': unavailable, 'notice_message_id': notice.message_id,
+        'status_chat_id': status_chat_id, 'media_count': None,
     }
-    text = (f'📊 <b>Pre-transfer scan complete</b>\nDestination: <b>{esc(target_title)}</b>\n'
-            f'🖼️ Transferable media found: <b>{count}</b>\n'
-            f'⚠️ Unavailable/deleted messages: <b>{unavailable}</b>\n'
-            f'📝 Text and unsupported files will not be transferred.\n\n'
+    text = (f'📤 <b>Transfer confirmation</b>\nDestination: <b>{esc(target_title)}</b>\n'
+            f'📍 Message range: <code>{start_id}–{end_id}</code>\n'
+            f'⚡ Pre-scan disabled — koi temporary forwarded message nahi bheja jayega.\n'
+            f'Live media count transfer ke dauran update hoga.\n\n'
             f'Confirm karne par actual transfer shuru hoga.')
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('✅ Confirm Transfer', callback_data='xfer:confirm'),
                                       InlineKeyboardButton('❌ Cancel', callback_data='xfer:cancel')]])
-    try:
-        await bot.edit_message_text(chat_id=user_id, message_id=notice.message_id,
-                                    text=text, parse_mode='HTML', reply_markup=keyboard)
-    except TelegramError:
-        await bot.send_message(user_id, text, parse_mode='HTML', reply_markup=keyboard)
+    await bot.send_message(user_id, text, parse_mode='HTML', reply_markup=keyboard)
 
 
 async def on_transfer_confirmation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
+    if operations_stopped():
+        await query.answer('Emergency Kill Switch active hai.', show_alert=True)
+        return
     if query.message.chat.type != 'private':
         await query.answer('DM only!', show_alert=True)
         return
@@ -1670,9 +1660,12 @@ async def on_transfer_confirmation_callback(update: Update, context: ContextType
     target = pending['target_chat_id']
     source = pending['source_chat_id']
     start_id, end_id = pending['start_id'], pending['end_id']
-    total = pending['media_count']
+    total = pending.get('media_count')
     if pending['target_type'] == 'channel':
-        await query.edit_message_text(f'🚀 Channel transfer start ho raha hai. Scanned media: {total}')
+        active_transfers[target] = {'running': True, 'current': start_id, 'start': start_id,
+            'end': end_id, 'transferred': 0, 'skipped': 0, 'owner_id': user_id,
+            'target_title': pending['target_title'], 'total_media': None}
+        await query.edit_message_text('🚀 Channel transfer start ho raha hai. Live media count update hoga.')
         asyncio.create_task(_channel_transfer_worker(context.bot, user_id, target, source,
                                                      start_id, end_id, query.message.message_id))
         return
@@ -1685,12 +1678,51 @@ async def on_transfer_confirmation_callback(update: Update, context: ContextType
         'target_title': pending['target_title'], 'total_media': total, 'media_scanned': 0}
     status_chat_id = pending.get('status_chat_id') or target
     status_msg = await context.bot.send_message(status_chat_id,
-        f'🚀 Transfer started. Scanned media: {total}. Live progress yahin update hoga.')
+        '🚀 Transfer started. Pre-scan disabled; live media count yahin update hoga.')
     _save_transfer_job_db(target, source, start_id, end_id, start_id, 0, 0, status_msg.message_id, 1)
     asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id, source, start_id, end_id))
 
 
+async def cmd_emergencykill(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global emergency_stop_active
+    user = update.effective_user
+    if not user or not is_owner(user.id):
+        await update.effective_message.reply_text('⛔ Sirf bot owner emergency kill switch chala sakta hai.')
+        return
+    emergency_stop_active = True
+    set_config('emergency_stop', '1')
+    pending_transfer_confirmations.clear()
+    stopped = 0
+    for target_id, state in list(active_transfers.items()):
+        if state.get('running'):
+            state['running'] = False
+            _delete_transfer_job_db(target_id)
+            stopped += 1
+    await update.effective_message.reply_text(
+        '🛑 <b>EMERGENCY KILL SWITCH ON</b>\n'
+        'Active transfers stop signal bhej diya. Auto-sorting aur scheduled deliveries pause hain.\n'
+        'Pending scheduled items delete nahi hue; resume ke baad continue ho sakte hain.',
+        parse_mode='HTML')
+
+
+async def cmd_emergencyresume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global emergency_stop_active
+    user = update.effective_user
+    if not user or not is_owner(user.id):
+        await update.effective_message.reply_text('⛔ Sirf bot owner emergency switch resume kar sakta hai.')
+        return
+    emergency_stop_active = False
+    set_config('emergency_stop', '0')
+    await update.effective_message.reply_text(
+        '🟢 <b>Emergency Kill Switch OFF</b>\nNaye operations, auto-sorting aur scheduler dobara allow hain. '
+        'Jo transfer beech mein ruka tha use zarurat ho to dobara start karein.',
+        parse_mode='HTML')
+
+
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if operations_stopped():
+        await emergency_block_message(update)
+        return
     chat = update.effective_chat
     user = update.effective_user
     msg = update.effective_message
@@ -1789,6 +1821,9 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_transfer_destination_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if operations_stopped():
+        await query.answer('Emergency Kill Switch active hai.', show_alert=True)
+        return
     user = query.from_user
     if query.message.chat.type != "private":
         await query.answer("DM only!", show_alert=True)
@@ -1810,7 +1845,7 @@ async def on_transfer_destination_callback(update: Update, context: ContextTypes
         return
     start_id = min(state["start_msg_id"], state["end_msg_id"])
     end_id = max(state["start_msg_id"], state["end_msg_id"])
-    await query.answer("Pre-scan starting…")
+    await query.answer("Destination verify ho raha hai…")
     try:
         bot_member = await context.bot.get_chat_member(target_chat_id, context.bot.id)
         if target.get("target_type") == "channel":
@@ -1824,7 +1859,7 @@ async def on_transfer_destination_callback(update: Update, context: ContextTypes
         await context.bot.send_message(user.id, f"Destination permission check fail: {esc(e)}")
         return
     try:
-        await query.edit_message_text("🔎 Destination verify ho gaya. Pre-transfer scan shuru...")
+        await query.edit_message_text("✅ Destination verify ho gaya. Ab transfer confirmation bhej raha hoon...")
     except TelegramError:
         pass
     grp = get_group(target_chat_id) if target.get("target_type") != "channel" else None
@@ -1945,6 +1980,8 @@ async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== CORE ROUTING & ADMIN PRIORITY DEDUP (NO CAPTIONS, 3 TOPICS ONLY) ====================
 async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, file_id: str, sender_is_admin: bool, fallback_general: bool = False, ) -> bool:
+    if operations_stopped():
+        return False
     chat_id = grp["chat_id"]
     if item_type == "photo":
         target_topic = grp.get("pics_topic")
@@ -1981,6 +2018,8 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
         send_kwargs["message_thread_id"] = target_topic
 
     try:
+        if operations_stopped():
+            return False
         if item_type == "photo":
             sent = await bot.send_photo(photo=file_id, **send_kwargs)
         else:
@@ -2394,6 +2433,9 @@ async def scheduler_background_loop(app: Application):
     await asyncio.sleep(15)
     while True:
         try:
+            if operations_stopped():
+                await asyncio.sleep(2)
+                continue
             now_ts = int(time.time())
             last_run = int(get_config("scheduler_last_run", "0") or "0")
 
@@ -2935,6 +2977,9 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_bot_startup(app: Application):
     with db_ctx() as conn:
         jobs = [dict(r) for r in conn.execute("SELECT * FROM active_transfer_jobs WHERE running = 1").fetchall()]
+        if operations_stopped():
+            conn.execute("DELETE FROM active_transfer_jobs")
+            jobs = []
 
     for job in jobs:
         target_id = job["target_chat_id"]
@@ -2970,7 +3015,9 @@ async def on_bot_startup(app: Application):
         try:
             await app.bot.send_message(
                 chat_id=owner_id,
-                text="🟢 <b>Bhalu Bot Online!</b>\nServer start ho gaya hai aur pending queues/tasks restore kar diye gaye hain.",
+                text=("🟢 <b>Bhalu Bot Online!</b>\nEmergency Kill Switch active hai; operations paused hain."
+                      if operations_stopped() else
+                      "🟢 <b>Bhalu Bot Online!</b>\nServer start ho gaya hai aur pending queues/tasks restore kar diye gaye hain."),
                 parse_mode="HTML",
             )
         except TelegramError:
@@ -3229,6 +3276,7 @@ async def cmd_dashboard(update, context):
         '🛡️ Moderation: /warn, /ban, /unban, /silent\n'
         '📦 Transfer: /setstart, /setend, /transfer, /selftransfer\n'
         '📊 Status: /tstatus or /transferstatus | 🛑 Stop: /stoptransfer\n'
+        '🚨 Emergency: /emergencykill /emergencyresume\n'
         '📨 Scheduler: /schedule\n'
         '📊 Counts: /setcount\n'
         '📌 Messages: reply + /pin, /unpin, /del\n'
@@ -3253,6 +3301,9 @@ async def auto_stats_background_loop(app):
     """Send owner one daily report at 03:00 Asia/Kolkata."""
     ist = timezone(timedelta(hours=5, minutes=30))
     while True:
+        if operations_stopped():
+            await asyncio.sleep(5)
+            continue
         with db_ctx() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS daily_media_stats ( chat_id INTEGER, day TEXT, pics INTEGER DEFAULT 0, videos INTEGER DEFAULT 0, long_videos INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day))""")
             cols = {r[1] for r in conn.execute('PRAGMA table_info(daily_media_stats)').fetchall()}
@@ -3270,6 +3321,8 @@ async def auto_stats_background_loop(app):
         with db_ctx() as conn:
             groups = [dict(r) for r in conn.execute('SELECT * FROM groups WHERE is_active=1 ORDER BY title').fetchall()]
         for grp in groups:
+            if operations_stopped():
+                break
             with db_ctx() as conn:
                 row = conn.execute('SELECT * FROM daily_media_stats WHERE chat_id=? AND day=?', (grp['chat_id'], day)).fetchone()
             pics = int(row['pics'] or 0) if row else 0
@@ -3289,6 +3342,8 @@ async def auto_stats_background_loop(app):
 
 
 async def _send_scheduled_album(app, batch_rows, chat_id):
+    if operations_stopped():
+        return
     """Send same-type batches as albums; mixed photo/video batches as individual messages. Mixed items are deliberately sent to General one-by-one so BHALU's normal per-message media detector can classify and route each item independently. """
     grp = get_group(chat_id) or {}
     with db_ctx() as conn:
@@ -3319,6 +3374,8 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
                 media.append(InputMediaVideo(media=r['file_id']))
         if not media:
             for r in fresh:
+                if operations_stopped():
+                    return
                 await app.bot.send_message(chat_id=chat_id, text=r.get('text_content') or '')
         else:
             types = {r['media_type'] for r in fresh if r['media_type'] in ('photo','video','long_video')}
@@ -3341,6 +3398,8 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
 
             if mixed_media:
                 for r in fresh:
+                    if operations_stopped():
+                        return
                     item_kwargs = {'chat_id': chat_id}
                     typ = r['media_type']
                     col = 'pics_topic' if typ == 'photo' else ('long_videos_topic' if typ == 'long_video' else 'videos_topic')
@@ -3405,6 +3464,9 @@ async def scheduler_background_loop(app):
     await asyncio.sleep(5)
     while True:
         try:
+            if operations_stopped():
+                await asyncio.sleep(2)
+                continue
             with db_ctx() as conn:
                 first = conn.execute("""SELECT i.* FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' ORDER BY i.item_id LIMIT 1""").fetchone()
                 if not first:
@@ -3461,8 +3523,6 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
     retry_success = 0
     total_items = max(1, end_id - start_id + 1)
     total_media = active_transfers.get(target, {}).get('total_media')
-    if total_media is None:
-        total_media = total_items
     media_scanned_ids = set()
     owner_id = active_transfers.get(target, {}).get("owner_id") or get_owner_id()
     dm_status = None
@@ -3473,14 +3533,15 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
         if done:
             processed = total_items
         media_scanned = len(media_scanned_ids)
-        pct = 100 if done else (min(100, round((media_scanned / max(1, total_media)) * 100)))
+        pct = 100 if done else min(100, round((processed / max(1, total_items)) * 100))
         bar = '█' * (pct // 10) + '░' * (10 - pct // 10)
-        remaining = max(0, total_media - transferred)
+        remaining = str(max(0, total_media - transferred)) if total_media is not None else 'Live count'
+        media_total_label = f'{media_scanned}/{total_media}' if total_media is not None else f'{media_scanned} found so far (pre-scan off)'
         heading = ('🛑 <b>Transfer Stopped</b>' if stopped else
                    '✅ <b>Transfer Complete</b>' if done else '🚀 <b>Transfer in progress</b>')
         current_id = active_transfers.get(target, {}).get('current', current)
         return (f'{heading}\n{bar} <b>{pct}%</b>\n'
-                f'📦 Media found/scanned: <b>{media_scanned}/{total_media}</b>\n'
+                f'📦 Media found/scanned: <b>{media_total_label}</b>\n'
                 f'📍 Current message ID: <code>{current_id}</code>\n'
                 f'✅ Successfully transferred: <b>{transferred}</b>\n'
                 f'⏳ Media remaining: <b>{remaining}</b>\n'
@@ -3508,6 +3569,8 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
 
     async def process(mid):
         nonlocal transferred, skipped
+        if operations_stopped() or not active_transfers.get(target, {}).get('running', False):
+            return False
         try:
             temp = await bot.forward_message(chat_id=target, from_chat_id=src_chat_id, message_id=mid)
             await safe_delete(temp)
@@ -3573,7 +3636,7 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
         await update_progress()
 
         for mid in range(current, end_id + 1):
-            if not active_transfers.get(target, {}).get('running', False):
+            if operations_stopped() or not active_transfers.get(target, {}).get('running', False):
                 break
             active_transfers[target]['current'] = mid
             ok = await process(mid)
@@ -3587,9 +3650,11 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
             await update_progress()
             await asyncio.sleep(0.15)
 
-        if failed_ids and active_transfers.get(target, {}).get('running', False):
+        if failed_ids and not operations_stopped() and active_transfers.get(target, {}).get('running', False):
             still_failed = []
             for mid in failed_ids:
+                if operations_stopped() or not active_transfers.get(target, {}).get('running', False):
+                    break
                 if not await process(mid):
                     still_failed.append(mid)
                 else:
@@ -3603,7 +3668,7 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
             if still_failed:
                 increment_daily_failed(target, len(still_failed))
 
-        stopped = not active_transfers.get(target, {}).get('running', False)
+        stopped = operations_stopped() or not active_transfers.get(target, {}).get('running', False)
         _delete_transfer_job_db(target)
         if not stopped:
             active_transfers.setdefault(target, {})['current'] = end_id
@@ -3673,6 +3738,8 @@ _original_on_group_message = on_group_message
 
 async def on_group_message(update, context):
     """Use original routing/moderation with 4-in-8 flood and scam screening."""
+    if operations_stopped():
+        return
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not user or chat.type not in ('group','supergroup'):
         return
@@ -3759,6 +3826,8 @@ def _channel_post_fingerprint(msg):
 
 
 async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if operations_stopped():
+        return
     """Record channel posts and media statistics. Channels have no ordinary member posts to moderate."""
     msg = update.channel_post
     if not msg:
@@ -3790,6 +3859,8 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_edited_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if operations_stopped():
+        return
     msg = update.edited_channel_post
     if not msg:
         return
@@ -3822,6 +3893,7 @@ async def start_bot():
     logger.info("[STARTUP 4/7] Building Telegram application.")
     app = Application.builder().token(BOT_TOKEN).build()
 
+    app.add_handler(MessageHandler(filters.ALL, emergency_operation_gate), group=-2)
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_chat_join_request))
@@ -3864,6 +3936,8 @@ async def start_bot():
     app.add_handler(CommandHandler("selftransfer", cmd_selftransfer))
     app.add_handler(CommandHandler(["tstatus", "transferstatus"], cmd_tstatus))
     app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
+    app.add_handler(CommandHandler("emergencykill", cmd_emergencykill))
+    app.add_handler(CommandHandler("emergencyresume", cmd_emergencyresume))
 
     app.add_handler(CommandHandler("schedule", cmd_schedule))
 
@@ -3939,7 +4013,9 @@ async def start_bot():
 def main():
     logger.info("[STARTUP 2/7] Initializing database at: %s", DB_PATH)
     init_db()
-    logger.info("DATABASE INITIALIZED SUCCESSFULLY.")
+    global emergency_stop_active
+    emergency_stop_active = get_config("emergency_stop", "0") == "1"
+    logger.info("DATABASE INITIALIZED SUCCESSFULLY. Emergency stop: %s", emergency_stop_active)
     Thread(target=run_web, daemon=True, name="BhaluFlaskServer").start()
     logger.info("Flask server thread launched.")
     Thread(target=auto_ping_loop, daemon=True, name="BhaluAutoPing").start()
