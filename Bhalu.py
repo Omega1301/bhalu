@@ -501,25 +501,28 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     new_status = result.new_chat_member.status
     old_status = result.old_chat_member.status
 
-    if old_status in ("left", "kicked") and new_status in ("member", "administrator"):
+    if new_status in ("member", "administrator"):
         actor = result.from_user
         adder_info = f"{esc(actor.full_name)} (@{esc(actor.username or 'no_username')}, ID: <code>{actor.id}</code>)"
-        ensure_group(chat.id, chat.title or "Unnamed", adder_info)
+        # Register automatically whenever BHALU is present; /start is not required.
+        is_new = ensure_group(chat.id, chat.title or "Unnamed", adder_info)
 
-        try:
-            member_count = await context.bot.get_chat_member_count(chat.id)
-        except TelegramError:
-            member_count = "Unknown"
+        # Notify only on a genuine first add/re-add, not on permission changes.
+        if is_new or old_status in ("left", "kicked"):
+            try:
+                member_count = await context.bot.get_chat_member_count(chat.id)
+            except TelegramError:
+                member_count = "Unknown"
 
-        await notify_owner(
-            context,
-            f"🆕 <b>Bhalu Added to New Group!</b>\n"
-            f"📌 <b>Group:</b> {esc(chat.title)}\n"
-            f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>\n"
-            f"👥 <b>Members:</b> {member_count}\n"
-            f"👤 <b>Added By:</b> {adder_info}\n"
-            f"⚙️ <b>Status:</b> {new_status}",
-        )
+            await notify_owner(
+                context,
+                f"🆕 <b>Bhalu Added to New Group!</b>\n"
+                f"📌 <b>Group:</b> {esc(chat.title)}\n"
+                f"🆔 <b>Chat ID:</b> <code>{chat.id}</code>\n"
+                f"👥 <b>Members:</b> {member_count}\n"
+                f"👤 <b>Added By:</b> {adder_info}\n"
+                f"⚙️ <b>Status:</b> {new_status}",
+            )
     elif new_status in ("left", "kicked"):
         update_group_field(chat.id, "is_active", 0)
         await notify_owner(
@@ -1549,8 +1552,30 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.effective_message
 
-    # Channel destination transfer is started privately: /transfer <channel_id>.
-    # The source range is still selected in its source group with /setstart and /setend.
+    # In DM, show every automatically registered group/channel as a tap-to-select destination.
+    # No manual chat ID, /start, or Render log lookup is required.
+    if chat.type == "private" and not context.args:
+        targets = await get_admin_groups_for_user(context.bot, user.id)
+        if not targets:
+            await msg.reply_text("Abhi koi registered group/channel nahi mila jahan aap admin hon. BHALU ko destination mein admin banayein.")
+            return
+        with db_ctx() as conn:
+            state = conn.execute("SELECT * FROM transfer_state WHERE user_id=?", (user.id,)).fetchone()
+        if not state or not state["source_chat_id"] or not state["start_msg_id"] or not state["end_msg_id"]:
+            await msg.reply_text("Pehle source group mein pehle aur aakhiri media par reply karke /setstart aur /setend set karein.")
+            return
+        rows = []
+        for target in targets:
+            prefix = "📢" if target.get("target_type") == "channel" else "👥"
+            title = (target.get("title") or str(target["chat_id"]))[:28]
+            rows.append([InlineKeyboardButton(f"{prefix} {title}", callback_data=f"xfer:select:{target['chat_id']}")])
+        await msg.reply_text(
+            "📤 <b>Transfer destination chunein</b>\n"
+            f"Source range: <code>{min(state['start_msg_id'], state['end_msg_id'])}</code>–<code>{max(state['start_msg_id'], state['end_msg_id'])}</code>",
+            reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML")
+        return
+
+    # Backward-compatible manual ID option; the normal flow above needs no ID.
     if chat.type == "private" and context.args:
         try:
             target_chat_id = int(context.args[0])
@@ -1631,6 +1656,63 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     _save_transfer_job_db(chat.id, src_chat_id, start_id, end_id, start_id, 0, 0, status_msg.message_id, 1)
     asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id, src_chat_id, start_id, end_id))
+
+
+async def on_transfer_destination_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    if query.message.chat.type != "private":
+        await query.answer("DM only!", show_alert=True)
+        return
+    try:
+        target_chat_id = int(query.data.split(":", 2)[2])
+    except (ValueError, IndexError):
+        await query.answer("Invalid destination", show_alert=True)
+        return
+    targets = await get_admin_groups_for_user(context.bot, user.id)
+    target = next((t for t in targets if int(t["chat_id"]) == target_chat_id), None)
+    if not target:
+        await query.answer("Ye destination ab available nahi hai ya aap admin nahi hain.", show_alert=True)
+        return
+    with db_ctx() as conn:
+        state = conn.execute("SELECT * FROM transfer_state WHERE user_id=?", (user.id,)).fetchone()
+    if not state or not state["source_chat_id"] or not state["start_msg_id"] or not state["end_msg_id"]:
+        await query.answer("Pehle /setstart aur /setend set karein.", show_alert=True)
+        return
+    start_id = min(state["start_msg_id"], state["end_msg_id"])
+    end_id = max(state["start_msg_id"], state["end_msg_id"])
+    await query.answer("Transfer starting…")
+    try:
+        await query.edit_message_text(f"🚀 Transfer start: {esc(target.get('title') or str(target_chat_id))}\nRange: {start_id}–{end_id}")
+    except TelegramError:
+        pass
+    if target.get("target_type") == "channel":
+        try:
+            bot_member = await context.bot.get_chat_member(target_chat_id, context.bot.id)
+            if bot_member.status != "administrator":
+                await context.bot.send_message(user.id, "BHALU ko channel mein admin aur Post Messages permission dein.")
+                return
+        except TelegramError as e:
+            await context.bot.send_message(user.id, f"Channel permission check fail: {esc(e)}")
+            return
+        asyncio.create_task(_channel_transfer_worker(context.bot, user.id, target_chat_id,
+                           state["source_chat_id"], start_id, end_id, query.message.message_id))
+        return
+    grp = get_group(target_chat_id)
+    if not grp:
+        await context.bot.send_message(user.id, "Destination group record nahi mila. BHALU ko group mein dobara add karein.")
+        return
+    if active_transfers.get(target_chat_id, {}).get("running"):
+        await context.bot.send_message(user.id, "Is destination group mein pehle se transfer chal raha hai.")
+        return
+    active_transfers[target_chat_id] = {"running": True, "current": start_id, "start": start_id,
+                                        "end": end_id, "transferred": 0, "skipped": 0}
+    status_msg = await context.bot.send_message(
+        target_chat_id, f"🚀 Transfer started: {start_id}–{end_id}. Progress yahin update hoga.")
+    _save_transfer_job_db(target_chat_id, state["source_chat_id"], start_id, end_id, start_id, 0, 0,
+                          status_msg.message_id, 1)
+    asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id,
+                       state["source_chat_id"], start_id, end_id))
 
 
 async def cmd_selftransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3351,6 +3433,9 @@ async def on_group_message(update, context):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not user or chat.type not in ('group','supergroup'):
         return
+    # Existing groups are auto-registered on their next message too, so admins
+    # do not have to run /start again after updating or re-adding the bot.
+    ensure_group(chat.id, chat.title or 'Unnamed', f"Auto-registered (seen user ID: {user.id})")
     pending_setup = awaiting_input.get((chat.id, user.id))
     if pending_setup and pending_setup.get('mode') == 'create_topics' and msg.text and await is_user_admin(context, chat.id, user.id):
         names = [x.strip() for x in msg.text.splitlines() if x.strip()]
@@ -3531,6 +3616,7 @@ async def start_bot():
     app.add_handler(CommandHandler("setstart", cmd_setstart))
     app.add_handler(CommandHandler("setend", cmd_setend))
     app.add_handler(CommandHandler("transfer", cmd_transfer))
+    app.add_handler(CallbackQueryHandler(on_transfer_destination_callback, pattern="^xfer:select:"))
     app.add_handler(CommandHandler("selftransfer", cmd_selftransfer))
     app.add_handler(CommandHandler("tstatus", cmd_tstatus))
     app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
