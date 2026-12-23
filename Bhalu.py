@@ -45,7 +45,7 @@ APP_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL", "")
 LONG_VIDEO_SECONDS = 20 * 60        # 20 minutes
 FLOOD_LIMIT = 4                     # 4 messages in 8 seconds = one flood strike
 FLOOD_WINDOW = 8                    # in seconds
-SCHEDULER_INTERVAL_SEC = 60         # 1 minute between 10-item albums
+SCHEDULER_INTERVAL_SEC = 0          # No post-set cooldown; partial batches use a separate 60-second arrival timer
 AUTO_STATS_INTERVAL_SEC = 6 * 3600  # 6 hours
 AUTO_BACKUP_INTERVAL_SEC = 6 * 3600 # 6 hours
 MAX_RETRY_AFTER = 3600
@@ -181,6 +181,7 @@ def init_db():
         _add_column_if_missing(cur, "schedule_items", "source_message_id INTEGER DEFAULT 0")
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS schedule_deliveries ( delivery_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER, item_id INTEGER, user_id INTEGER DEFAULT 0, chat_id INTEGER, status TEXT DEFAULT 'pending', error_msg TEXT DEFAULT '', updated_at TEXT, UNIQUE(item_id, chat_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS schedule_set_notifications ( batch_id INTEGER NOT NULL, set_number INTEGER NOT NULL, user_id INTEGER NOT NULL, status TEXT DEFAULT 'pending', updated_at TEXT, PRIMARY KEY(batch_id, set_number) ) """)
         # Safe migrations for databases created by older BHALU versions.
         # CREATE TABLE IF NOT EXISTS does not add columns to an existing table.
         _add_column_if_missing(cur, "schedule_deliveries", "user_id INTEGER DEFAULT 0")
@@ -2095,14 +2096,14 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 conn.execute("DELETE FROM user_schedule_groups WHERE user_id = ? AND chat_id = ?", (user.id, cid))
 
     selected_count = len(_get_selected_group_ids_for_user(user.id))
-    state_label = "▶️ Active (10 media / 1 min)"
+    state_label = "▶️ Active (10 items immediately; partial set after 60 sec)"
 
     await update.message.reply_text(
         f"🗓️ <b>Media Scheduler Setup (DM)</b>\n\n"
         f"• <b>Engine Status:</b> {state_label}\n"
         f"• <b>Your Admin Destinations:</b> {len(eligible_groups)}\n"
         f"• <b>Selected Destinations:</b> {selected_count}\n\n"
-        f"Neeche se ek ya multiple groups select karein. Selection ke baad isi DM mein photos/videos bhej dein. BHALU 10-media albums sab selected groups mein ek saath bhejega, har album ke beech 1 minute rukega:",
+        f"Neeche se ek ya multiple groups select karein. Selection ke baad isi DM mein photos/videos bhej dein. BHALU har item alag bhejega. 10 items poore hote hi set dispatch hoga; partial set pehle item ke 60 seconds baad dispatch hoga. Sets ke beech koi cooldown nahi hai:",
         reply_markup=_build_schedule_keyboard(user.id, eligible_groups),
         parse_mode="HTML",
     )
@@ -2173,7 +2174,7 @@ async def on_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             f"📥 <b>Batch #{batch_id} Ready!</b>\n"
             f"Selected Groups: <b>{len(selected_ids)}</b>\n\n"
             f"Ab isi DM mein apni photos/videos bhejte jayein.\n"
-            f"BHALU 10-media albums sab selected groups mein ek saath bhejega; har album ke baad 1 minute wait karega.",
+            f"BHALU har item alag bhejega. 10 items poore hote hi dispatch; partial set pehle item ke 60 seconds baad. Koi post-set cooldown nahi.",
             parse_mode="HTML",
         )
         return
@@ -2188,7 +2189,7 @@ def _enqueue_dm_item( user_id: int, selected_ids: list[int], media_type: str, fi
     if not selected_ids:
         return 0, 0
 
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     with db_ctx() as conn:
         draft = dm_draft_queues.get(user_id)
         if not draft:
@@ -2237,29 +2238,61 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     set_config(f"scheduler_paused_{uid}", "0")
-    await update.message.reply_text("▶️ <b>Aapka Scheduler Resumed!</b>\nPending queue har 1 minute ke gap par deliver hogi.", parse_mode="HTML")
+    await update.message.reply_text("▶️ <b>Aapka Scheduler Resumed!</b>\n10 items poore hote hi delivery hogi; partial set 60 seconds baad. Koi extra cooldown nahi.", parse_mode="HTML")
+
+
+def _scheduler_status_text(user_id: int) -> str:
+    """Compute unique-item and per-batch set counts from persisted delivery rows."""
+    with db_ctx() as conn:
+        batches = conn.execute(
+            "SELECT batch_id, COUNT(*) AS item_count FROM schedule_items WHERE user_id=? GROUP BY batch_id",
+            (user_id,),
+        ).fetchall()
+        item_rows = conn.execute("""SELECT i.batch_id, i.item_id, COUNT(d.delivery_id) AS delivery_count, SUM(CASE WHEN d.status='sent' THEN 1 ELSE 0 END) AS sent_count, SUM(CASE WHEN d.status='pending' THEN 1 ELSE 0 END) AS pending_count FROM schedule_items i LEFT JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE i.user_id=? GROUP BY i.item_id, i.batch_id""", (user_id,)).fetchall()
+        destination_count = conn.execute(
+            "SELECT COUNT(DISTINCT chat_id) FROM schedule_deliveries WHERE user_id=?",
+            (user_id,),
+        ).fetchone()[0]
+
+    total_sets = sum((int(r['item_count']) + 9) // 10 for r in batches)
+    per_batch = {}
+    delivered_items = 0
+    pending_items = 0
+    for r in item_rows:
+        bid = r['batch_id']
+        stats = per_batch.setdefault(bid, {'delivered': 0, 'pending': 0})
+        deliveries = int(r['delivery_count'] or 0)
+        sent = int(r['sent_count'] or 0)
+        pending = int(r['pending_count'] or 0)
+        if deliveries > 0 and sent == deliveries:
+            stats['delivered'] += 1
+            delivered_items += 1
+        elif pending > 0:
+            stats['pending'] += 1
+            pending_items += 1
+
+    delivered_sets = sum((v['delivered'] + 9) // 10 for v in per_batch.values())
+    pending_sets = sum((v['pending'] + 9) // 10 for v in per_batch.values())
+    paused = get_config(f"scheduler_paused_{user_id}", "0") == "1"
+    running = not paused and not operations_stopped()
+    return (
+        "📊 <b>SCHEDULER STATUS</b>\n\n"
+        f"📦 <b>Total Sets:</b> {total_sets}\n"
+        f"✅ <b>Delivered Sets:</b> {delivered_sets}\n"
+        f"⏳ <b>Pending Sets:</b> {pending_sets}\n\n"
+        f"📤 <b>Delivered Items:</b> {delivered_items}\n"
+        f"📥 <b>Pending Items:</b> {pending_items}\n\n"
+        f"🎯 <b>Destinations:</b> {destination_count}\n"
+        f"⚙️ <b>Scheduler:</b> {'Running' if running else 'Stopped'}"
+    )
 
 
 async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _check_dm_admin_access(update, context):
         return
-    uid = update.effective_user.id
-
-    with db_ctx() as conn:
-        rows = conn.execute(""" SELECT b.batch_id, b.name, COUNT(DISTINCT i.item_id) AS total_items, SUM(CASE WHEN d.status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt, SUM(CASE WHEN d.status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt, SUM(CASE WHEN d.status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt FROM schedule_batches b LEFT JOIN schedule_items i ON b.batch_id = i.batch_id LEFT JOIN schedule_deliveries d ON b.batch_id = d.batch_id WHERE b.user_id = ? GROUP BY b.batch_id ORDER BY b.batch_id DESC LIMIT 15 """, (uid,)).fetchall()
-
-    if not rows:
-        await update.message.reply_text("📭 Aapki queue abhi khaali hai.")
-        return
-
-    lines = ["📋 <b>Your Scheduler Batches &amp; Queue:</b>\n"]
-    for r in rows:
-        lines.append(
-            f"• <b>Batch #{r['batch_id']}</b> ({esc(r['name'])})\n"
-            f" 📦 Items: {r['total_items']} | ⏳ Pending: {r['pending_cnt'] or 0} | "
-            f"✅ Sent: {r['sent_cnt'] or 0} | ⚠️ Skipped: {r['skipped_cnt'] or 0}"
-        )
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    await update.effective_message.reply_text(
+        _scheduler_status_text(update.effective_user.id), parse_mode="HTML"
+    )
 
 
 async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2274,7 +2307,7 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ Koi pending scheduled delivery nahi bachi hai.")
         return
 
-    lines = ["🕒 <b>Next 20 Pending Deliveries (1-minute batch interval):</b>\n"]
+    lines = ["🕒 <b>Next 20 Pending Deliveries (10 items immediately; partial set after 60 seconds):</b>\n"]
     for idx, r in enumerate(rows, start=1):
         lines.append(
             f"{idx}. Batch #{r['batch_id']} | Item #{r['item_id']} ({r['media_type']}) ➡️ <b>{esc(r['title'] or 'Destination')}</b>"
@@ -2285,37 +2318,8 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_schedule_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _check_dm_admin_access(update, context):
         return
-    uid = update.effective_user.id
-
-    with db_ctx() as conn:
-        stats = conn.execute(""" SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt, SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt, SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt FROM schedule_deliveries WHERE user_id = ? """, (uid,)).fetchone()
-
-    paused = get_config(f"scheduler_paused_{uid}", "0") == "1"
-    last_run = int(get_config("scheduler_last_run", "0") or "0")
-    pending = stats["pending_cnt"] or 0
-    sent = stats["sent_cnt"] or 0
-    skipped = stats["skipped_cnt"] or 0
-
-    if paused:
-        next_info = "⏸️ Paused"
-    elif pending == 0:
-        next_info = "⚪ Queue empty"
-    elif last_run == 0:
-        next_info = "🚀 Ready (running shortly)"
-    else:
-        rem = max(0, (last_run + SCHEDULER_INTERVAL_SEC) - int(time.time()))
-        mins, secs = divmod(rem, 60)
-        next_info = f"⏳ ~{mins}m {secs}s me next delivery"
-
-    await update.message.reply_text(
-        f"📊 <b>Scheduler Live Status</b>\n\n"
-        f"• <b>State:</b> {'Paused' if paused else 'Running'}\n"
-        f"• <b>Next Delivery:</b> {next_info}\n"
-        f"• <b>Selected Groups:</b> {len(_get_selected_group_ids_for_user(uid))}\n\n"
-        f"⏳ <b>Pending Deliveries:</b> {pending}\n"
-        f"✅ <b>Delivered:</b> {sent}\n"
-        f"⚠️ <b>Skipped (Failed):</b> {skipped}",
-        parse_mode="HTML",
+    await update.effective_message.reply_text(
+        _scheduler_status_text(update.effective_user.id), parse_mode="HTML"
     )
 
 
@@ -2429,48 +2433,7 @@ async def _deliver_single_scheduled_item(app: Application, delivery: dict) -> tu
             return False, str(e)
 
 
-async def scheduler_background_loop(app: Application):
-    await asyncio.sleep(15)
-    while True:
-        try:
-            if operations_stopped():
-                await asyncio.sleep(2)
-                continue
-            now_ts = int(time.time())
-            last_run = int(get_config("scheduler_last_run", "0") or "0")
-
-            if now_ts - last_run >= SCHEDULER_INTERVAL_SEC:
-                with db_ctx() as conn:
-                    pending_rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, d.user_id, d.chat_id, i.media_type, i.file_id, i.file_unique_id, i.caption, i.text_content FROM schedule_deliveries d JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'pending' ORDER BY d.item_id ASC, d.delivery_id ASC LIMIT 25 """).fetchall()
-
-                chosen = None
-                for r in pending_rows:
-                    uid = r["user_id"] or 0
-                    if get_config(f"scheduler_paused_{uid}", "0") != "1":
-                        chosen = dict(r)
-                        break
-
-                if chosen:
-                    success, err = await _deliver_single_scheduled_item(app, chosen)
-                    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                    new_status = "sent" if success else "skipped"
-
-                    with db_ctx() as conn:
-                        conn.execute(
-                            """ UPDATE schedule_deliveries SET status = ?, error_msg = ?, updated_at = ? WHERE delivery_id = ? """,
-                            (new_status, err, now_str, chosen["delivery_id"]),
-                        )
-
-                    set_config("scheduler_last_run", str(int(time.time())))
-                    if success:
-                        await _delete_dm_source_if_fully_delivered(app.bot, chosen["item_id"])
-                    if not success:
-                        logger.warning(f"Scheduled delivery #{chosen['delivery_id']} skipped: {err}")
-        except Exception as e:
-            logger.warning(f"Scheduler loop error: {e}")
-
-        await asyncio.sleep(15)
-
+# Legacy single-item cooldown worker removed; the batch scheduler below is the sole scheduler worker.
 
 # ==================== SAFE SQLITE BACKUP & VALIDATED RESTORE ====================
 def _create_sqlite_snapshot() -> str:
@@ -3342,108 +3305,123 @@ async def auto_stats_background_loop(app):
 
 
 async def _send_scheduled_album(app, batch_rows, chat_id):
+    """Deliver each queued item separately and persist each confirmed send immediately."""
     if operations_stopped():
         return
-    """Send same-type batches as albums; mixed photo/video batches as individual messages. Mixed items are deliberately sent to General one-by-one so BHALU's normal per-message media detector can classify and route each item independently. """
     grp = get_group(chat_id) or {}
     with db_ctx() as conn:
-        channel_row = conn.execute("SELECT * FROM channels WHERE chat_id=? AND is_active=1", (chat_id,)).fetchone()
+        channel_row = conn.execute(
+            "SELECT 1 FROM channels WHERE chat_id=? AND is_active=1", (chat_id,)
+        ).fetchone()
     is_channel = bool(channel_row)
-    rows = [dict(r) for r in batch_rows]
-    # Exact duplicate guard using the existing per-group media index.
-    fresh = []
-    for r in rows:
-        key = r.get('file_unique_id') or ''
-        if key:
+
+    for raw in batch_rows:
+        if operations_stopped():
+            return
+        r = dict(raw)
+        with db_ctx() as conn:
+            state = conn.execute(
+                "SELECT status FROM schedule_deliveries WHERE item_id=? AND chat_id=?",
+                (r['item_id'], chat_id),
+            ).fetchone()
+        if not state or state['status'] != 'pending':
+            continue
+
+        key = r.get('file_unique_id') or f"schedule_{r['item_id']}"
+        if r['media_type'] in ('photo', 'video', 'long_video') and r.get('file_unique_id'):
             with db_ctx() as conn:
-                exists = conn.execute('SELECT 1 FROM media_items WHERE chat_id=? AND unique_key=? LIMIT 1', (chat_id, key)).fetchone()
+                exists = conn.execute(
+                    'SELECT 1 FROM media_items WHERE chat_id=? AND unique_key=? LIMIT 1',
+                    (chat_id, r['file_unique_id']),
+                ).fetchone()
             if exists:
                 with db_ctx() as conn:
-                    conn.execute("UPDATE schedule_deliveries SET status='skipped', error_msg='Duplicate media', updated_at=? WHERE item_id=? AND chat_id=?",
-                                 (datetime.now(timezone.utc).isoformat(), r['item_id'], chat_id))
+                    conn.execute(
+                        "UPDATE schedule_deliveries SET status='skipped', error_msg='Duplicate media', updated_at=? WHERE item_id=? AND chat_id=? AND status='pending'",
+                        (datetime.now(timezone.utc).isoformat(), r['item_id'], chat_id),
+                    )
                 continue
-        fresh.append(r)
-    if not fresh:
-        return
-    try:
-        media = []
-        for r in fresh:
-            if r['media_type'] == 'photo':
-                media.append(InputMediaPhoto(media=r['file_id']))
-            elif r['media_type'] in ('video','long_video'):
-                media.append(InputMediaVideo(media=r['file_id']))
-        if not media:
-            for r in fresh:
-                if operations_stopped():
-                    return
-                await app.bot.send_message(chat_id=chat_id, text=r.get('text_content') or '')
-        else:
-            types = {r['media_type'] for r in fresh if r['media_type'] in ('photo','video','long_video')}
-            mixed_media = len(types) > 1
 
-            # Same media type: keep the existing topic routing and album behaviour.
-            # Mixed types: send every item separately and route it using its known
-            # source media_type. A bot cannot receive its own outgoing messages as
-            # updates, so relying on BHALU to re-detect its own General-topic posts
-            # would be unreliable; direct per-item topic routing is deterministic.
-            thread_id = None
-            if not is_channel and not mixed_media and len(types) == 1:
-                only_type = next(iter(types))
-                col = 'pics_topic' if only_type == 'photo' else ('long_videos_topic' if only_type == 'long_video' else 'videos_topic')
-                thread_id = grp.get(col)
-
-            send_kwargs = {'chat_id': chat_id}
+        typ = r.get('media_type')
+        caption = (r.get('caption') or '').strip() or None
+        kwargs = {'chat_id': chat_id}
+        if not is_channel:
+            topic_col = (
+                'pics_topic' if typ == 'photo' else
+                ('long_videos_topic' if typ == 'long_video' else 'videos_topic')
+            )
+            thread_id = grp.get(topic_col)
             if thread_id:
-                send_kwargs['message_thread_id'] = thread_id
+                kwargs['message_thread_id'] = thread_id
 
-            if mixed_media:
-                for r in fresh:
-                    if operations_stopped():
-                        return
-                    item_kwargs = {'chat_id': chat_id}
-                    typ = r['media_type']
-                    col = 'pics_topic' if typ == 'photo' else ('long_videos_topic' if typ == 'long_video' else 'videos_topic')
-                    item_thread_id = None if is_channel else grp.get(col)
-                    if item_thread_id:
-                        item_kwargs['message_thread_id'] = item_thread_id
-                    if typ == 'photo':
-                        await app.bot.send_photo(photo=r['file_id'], **item_kwargs)
-                    elif typ in ('video', 'long_video'):
-                        await app.bot.send_video(video=r['file_id'], **item_kwargs)
-                    elif r.get('text_content'):
-                        await app.bot.send_message(text=r['text_content'], **item_kwargs)
-            elif len(media) == 1:
-                r = next(r for r in fresh if r['media_type'] in ('photo','video','long_video'))
-                if r['media_type'] == 'photo':
-                    await app.bot.send_photo(photo=r['file_id'], **send_kwargs)
-                else:
-                    await app.bot.send_video(video=r['file_id'], **send_kwargs)
+        try:
+            if typ == 'text':
+                await app.bot.send_message(text=r.get('text_content') or '', **kwargs)
+            elif typ == 'photo':
+                await app.bot.send_photo(photo=r['file_id'], caption=caption, **kwargs)
+            elif typ in ('video', 'long_video'):
+                await app.bot.send_video(video=r['file_id'], caption=caption, **kwargs)
             else:
-                await app.bot.send_media_group(media=media, **send_kwargs)
-        now_s = datetime.now(timezone.utc).isoformat()
-        with db_ctx() as conn:
-            for r in fresh:
-                conn.execute("UPDATE schedule_deliveries SET status='sent', error_msg='', updated_at=? WHERE item_id=? AND chat_id=?", (now_s, r['item_id'], chat_id))
-                key = r.get('file_unique_id') or f"schedule_{r['item_id']}"
-                typ = r['media_type']
-                stat = 'stats_pics' if typ == 'photo' else ('stats_long' if typ == 'long_video' else 'stats_videos')
-                if typ in ('photo','video','long_video'):
-                    conn.execute('INSERT OR IGNORE INTO media_items(chat_id,item_type,unique_key,topic_id,posted_msg_id,is_admin) VALUES(?,?,?,?,?,1)',
-                                 (chat_id, typ, key, 0, 0))
-        for r in fresh:
-            typ = r['media_type']
-            if typ == 'photo': increment_stat(chat_id, 'stats_pics')
-            elif typ == 'video': increment_stat(chat_id, 'stats_videos')
-            elif typ == 'long_video': increment_stat(chat_id, 'stats_long')
-    except RetryAfter as e:
-        await asyncio.sleep(min(float(e.retry_after)+1, MAX_RETRY_AFTER))
-        raise
-    except TelegramError as e:
-        now_s = datetime.now(timezone.utc).isoformat()
-        with db_ctx() as conn:
-            for r in fresh:
-                conn.execute("UPDATE schedule_deliveries SET status='skipped', error_msg=?, updated_at=? WHERE item_id=? AND chat_id=?", (str(e)[:300], now_s, r['item_id'], chat_id))
-        increment_daily_failed(chat_id, len(fresh))
+                raise ValueError(f"Unsupported scheduled media type: {typ}")
+
+            # Only mark sent after Telegram returns a successful Message result.
+            now_s = datetime.now(timezone.utc).isoformat()
+            with db_ctx() as conn:
+                conn.execute(
+                    "UPDATE schedule_deliveries SET status='sent', error_msg='', updated_at=? WHERE item_id=? AND chat_id=? AND status='pending'",
+                    (now_s, r['item_id'], chat_id),
+                )
+                if typ in ('photo', 'video', 'long_video'):
+                    conn.execute(
+                        'INSERT OR IGNORE INTO media_items(chat_id,item_type,unique_key,topic_id,posted_msg_id,is_admin) VALUES(?,?,?,?,?,1)',
+                        (chat_id, typ, key, kwargs.get('message_thread_id', 0), 0),
+                    )
+            if typ == 'photo':
+                increment_stat(chat_id, 'stats_pics')
+            elif typ == 'video':
+                increment_stat(chat_id, 'stats_videos')
+            elif typ == 'long_video':
+                increment_stat(chat_id, 'stats_long')
+
+        except RetryAfter as e:
+            # Telegram explicitly rejected this attempt due to rate limiting; retry safely.
+            await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
+            try:
+                if typ == 'text':
+                    await app.bot.send_message(text=r.get('text_content') or '', **kwargs)
+                elif typ == 'photo':
+                    await app.bot.send_photo(photo=r['file_id'], caption=caption, **kwargs)
+                else:
+                    await app.bot.send_video(video=r['file_id'], caption=caption, **kwargs)
+                now_s = datetime.now(timezone.utc).isoformat()
+                with db_ctx() as conn:
+                    conn.execute(
+                        "UPDATE schedule_deliveries SET status='sent', error_msg='', updated_at=? WHERE item_id=? AND chat_id=? AND status='pending'",
+                        (now_s, r['item_id'], chat_id),
+                    )
+                    if typ in ('photo', 'video', 'long_video'):
+                        conn.execute(
+                            'INSERT OR IGNORE INTO media_items(chat_id,item_type,unique_key,topic_id,posted_msg_id,is_admin) VALUES(?,?,?,?,?,1)',
+                            (chat_id, typ, key, kwargs.get('message_thread_id', 0), 0),
+                        )
+                if typ == 'photo': increment_stat(chat_id, 'stats_pics')
+                elif typ == 'video': increment_stat(chat_id, 'stats_videos')
+                elif typ == 'long_video': increment_stat(chat_id, 'stats_long')
+            except TelegramError as retry_error:
+                with db_ctx() as conn:
+                    conn.execute(
+                        "UPDATE schedule_deliveries SET status='skipped', error_msg=?, updated_at=? WHERE item_id=? AND chat_id=? AND status='pending'",
+                        (str(retry_error)[:300], datetime.now(timezone.utc).isoformat(), r['item_id'], chat_id),
+                    )
+                increment_daily_failed(chat_id, 1)
+        except (TelegramError, ValueError) as e:
+            with db_ctx() as conn:
+                conn.execute(
+                    "UPDATE schedule_deliveries SET status='skipped', error_msg=?, updated_at=? WHERE item_id=? AND chat_id=? AND status='pending'",
+                    (str(e)[:300], datetime.now(timezone.utc).isoformat(), r['item_id'], chat_id),
+                )
+            increment_daily_failed(chat_id, 1)
+            logger.warning("Scheduled item %s failed for destination %s: %s", r['item_id'], chat_id, e)
 
 
 async def _delete_dm_source_if_fully_delivered(bot, item_id: int):
@@ -3459,47 +3437,148 @@ async def _delete_dm_source_if_fully_delivered(bot, item_id: int):
             logger.info(f"Could not delete completed DM source message {row['source_message_id']}: {e}")
 
 
+async def _notify_completed_scheduler_sets(bot, batch_id: int, user_id: int):
+    """Create/retry one DM notification per fully delivered, stable 10-item set."""
+    with db_ctx() as conn:
+        all_items = conn.execute(
+            "SELECT item_id FROM schedule_items WHERE batch_id=? ORDER BY item_id", (batch_id,)
+        ).fetchall()
+        completed_sets = []
+        for offset in range(0, len(all_items), 10):
+            chunk = all_items[offset:offset + 10]
+            ids = [r['item_id'] for r in chunk]
+            if not ids:
+                continue
+            marks = ','.join('?' for _ in ids)
+            state = conn.execute(f"""SELECT COUNT(*) AS item_count, SUM(CASE WHEN delivery_count>0 AND sent_count=delivery_count THEN 1 ELSE 0 END) AS done_count FROM ( SELECT i.item_id, COUNT(d.delivery_id) AS delivery_count, SUM(CASE WHEN d.status='sent' THEN 1 ELSE 0 END) AS sent_count FROM schedule_items i LEFT JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE i.item_id IN ({marks}) GROUP BY i.item_id )""", ids).fetchone()
+            if state and state['item_count'] == len(ids) and state['done_count'] == len(ids):
+                set_number = offset // 10 + 1
+                conn.execute(
+                    "INSERT OR IGNORE INTO schedule_set_notifications(batch_id,set_number,user_id,status,updated_at) VALUES(?,?,?,'pending',?)",
+                    (batch_id, set_number, user_id, datetime.now(timezone.utc).isoformat()),
+                )
+                pending_notice = conn.execute(
+                    "SELECT status FROM schedule_set_notifications WHERE batch_id=? AND set_number=?",
+                    (batch_id, set_number),
+                ).fetchone()
+                if pending_notice and pending_notice['status'] != 'sent':
+                    completed_sets.append(set_number)
+
+    if not completed_sets:
+        return
+
+    with db_ctx() as conn:
+        batch_totals = conn.execute(
+            "SELECT batch_id, COUNT(*) AS n FROM schedule_items WHERE user_id=? GROUP BY batch_id",
+            (user_id,),
+        ).fetchall()
+        total_sets = sum((int(r['n']) + 9) // 10 for r in batch_totals)
+        item_states = conn.execute("""SELECT i.batch_id,i.item_id,COUNT(d.delivery_id) AS n, SUM(CASE WHEN d.status='sent' THEN 1 ELSE 0 END) AS sent_n, SUM(CASE WHEN d.status='pending' THEN 1 ELSE 0 END) AS pending_n FROM schedule_items i LEFT JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE i.user_id=? GROUP BY i.batch_id,i.item_id""", (user_id,)).fetchall()
+        per_batch = {}
+        for r in item_states:
+            v = per_batch.setdefault(r['batch_id'], {'sent': 0, 'pending': 0})
+            if r['n'] and r['sent_n'] == r['n']:
+                v['sent'] += 1
+            elif r['pending_n']:
+                v['pending'] += 1
+        delivered_sets = sum((v['sent'] + 9) // 10 for v in per_batch.values())
+        pending_sets = sum((v['pending'] + 9) // 10 for v in per_batch.values())
+
+    for set_number in completed_sets:
+        try:
+            await bot.send_message(
+                chat_id=user_id,
+                text=(f"✅ Set {set_number} Delivered\n\n"
+                      f"📦 Total Sets: {total_sets}\n"
+                      f"✅ Delivered Sets: {delivered_sets}\n"
+                      f"⏳ Remaining Sets: {max(0, total_sets - delivered_sets)}"),
+            )
+            with db_ctx() as conn:
+                conn.execute(
+                    "UPDATE schedule_set_notifications SET status='sent',updated_at=? WHERE batch_id=? AND set_number=?",
+                    (datetime.now(timezone.utc).isoformat(), batch_id, set_number),
+                )
+        except TelegramError as e:
+            logger.warning("Scheduler set notification failed for batch %s set %s: %s", batch_id, set_number, e)
+
+
+_scheduler_worker_lock = asyncio.Lock()
+
+
 async def scheduler_background_loop(app):
-    """Take the next ten DM media items and send the same album to all selected groups in parallel, then wait 60 sec."""
-    await asyncio.sleep(5)
+    """Dispatch 10-item sets immediately; flush smaller sets 60s after their first item."""
+    await asyncio.sleep(2)
     while True:
         try:
             if operations_stopped():
-                await asyncio.sleep(2)
+                await asyncio.sleep(1)
                 continue
-            with db_ctx() as conn:
-                first = conn.execute("""SELECT i.* FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' ORDER BY i.item_id LIMIT 1""").fetchone()
-                if not first:
-                    batch_rows = []
-                else:
-                    batch_rows = conn.execute("""SELECT i.* FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' AND i.batch_id=? GROUP BY i.item_id ORDER BY i.item_id LIMIT 10""", (first['batch_id'],)).fetchall()
-                    pending_count = conn.execute("SELECT COUNT(DISTINCT i.item_id) FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' AND i.batch_id=?", (first['batch_id'],)).fetchone()[0]
-                    last_created = batch_rows[-1]['created_at'] if batch_rows else None
-            if batch_rows:
-                # If fewer than ten items, allow a 60-second quiet period so the owner can send the rest of an album.
-                if pending_count < 10 and last_created:
-                    try:
-                        created = datetime.strptime(last_created, '%Y-%m-%d %H:%M UTC').replace(tzinfo=timezone.utc)
-                        if (datetime.now(timezone.utc)-created).total_seconds() < 60:
-                            await asyncio.sleep(5)
-                            continue
-                    except Exception:
-                        pass
-                rows = [dict(r) for r in batch_rows]
+            if _scheduler_worker_lock.locked():
+                await asyncio.sleep(0.25)
+                continue
+
+            async with _scheduler_worker_lock:
                 with db_ctx() as conn:
-                    groups = [r['chat_id'] for r in conn.execute("SELECT DISTINCT chat_id FROM schedule_deliveries WHERE item_id IN (%s) AND status='pending'" % ','.join('?'*len(rows)), [r['item_id'] for r in rows]).fetchall()]
-                results = await asyncio.gather(*[_send_scheduled_album(app, rows, cid) for cid in groups], return_exceptions=True)
-                for cid, result in zip(groups, results):
-                    if isinstance(result, Exception):
-                        logger.exception("Scheduled destination batch failed for %s: %s", cid, result)
+                    first = conn.execute("""SELECT i.* FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' AND COALESCE((SELECT value FROM bot_config WHERE key='scheduler_paused_' || i.user_id), '0') != '1' ORDER BY i.item_id LIMIT 1""").fetchone()
+                    if not first:
+                        batch_rows = []
+                        pending_count = 0
+                        first_created = None
+                    else:
+                        batch_rows = conn.execute("""SELECT i.* FROM schedule_items i WHERE i.batch_id=? AND EXISTS ( SELECT 1 FROM schedule_deliveries d WHERE d.item_id=i.item_id AND d.status='pending' ) ORDER BY i.item_id LIMIT 10""", (first['batch_id'],)).fetchall()
+                        pending_count = conn.execute("""SELECT COUNT(DISTINCT i.item_id) FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE i.batch_id=? AND d.status='pending'""", (first['batch_id'],)).fetchone()[0]
+                        first_created = batch_rows[0]['created_at'] if batch_rows else None
+
+                if not batch_rows:
+                    await asyncio.sleep(1)
+                    continue
+
+                # Exactly 10 pending items: dispatch now. A partial set uses the
+                # timestamp of its own first pending item, not the batch's creation time.
+                if pending_count < 10 and first_created:
+                    created = None
+                    for fmt in ('%Y-%m-%d %H:%M:%S UTC', '%Y-%m-%d %H:%M UTC'):
+                        try:
+                            created = datetime.strptime(first_created, fmt).replace(tzinfo=timezone.utc)
+                            break
+                        except (TypeError, ValueError):
+                            continue
+                    if created is not None:
+                        remaining = 60 - (datetime.now(timezone.utc) - created).total_seconds()
+                        if remaining > 0:
+                            await asyncio.sleep(min(1.0, remaining))
+                            continue
+
+                rows = [dict(r) for r in batch_rows[:10]]
+                item_ids = [r['item_id'] for r in rows]
+                placeholders = ','.join('?' for _ in item_ids)
+                with db_ctx() as conn:
+                    destinations = [r['chat_id'] for r in conn.execute(
+                        f"SELECT DISTINCT chat_id FROM schedule_deliveries WHERE item_id IN ({placeholders}) AND status='pending'",
+                        item_ids,
+                    ).fetchall()]
+
+                # Work destination by destination; an individual failure is recorded
+                # and does not abort other destinations or unrelated queue items.
+                for cid in destinations:
+                    try:
+                        await _send_scheduled_album(app, rows, cid)
+                    except Exception:
+                        logger.exception("Scheduler destination pass failed for %s", cid)
+
+                # DM source cleanup is item-specific and rechecks every destination
+                # from SQLite. A single pending/skipped delivery prevents deletion.
                 for item in rows:
-                    await _delete_dm_source_if_fully_delivered(app.bot, item["item_id"])
-                await asyncio.sleep(60)
-            else:
-                await asyncio.sleep(5)
+                    await _delete_dm_source_if_fully_delivered(app.bot, item['item_id'])
+                await _notify_completed_scheduler_sets(app.bot, rows[0]['batch_id'], rows[0]['user_id'])
+
+                # Intentionally no sleep/cooldown here. The next ready set is picked
+                # on the next loop iteration immediately.
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.exception(f'Scheduler loop error: {e}')
-            await asyncio.sleep(10)
+            logger.exception("Scheduler loop error: %s", e)
+            await asyncio.sleep(1)
 
 
 def increment_daily_failed(chat_id: int, amount: int = 1):
@@ -3940,6 +4019,14 @@ async def start_bot():
     app.add_handler(CommandHandler("emergencyresume", cmd_emergencyresume))
 
     app.add_handler(CommandHandler("schedule", cmd_schedule))
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("queue", cmd_queue))
+    app.add_handler(CommandHandler(["schedulestatus", "schedule_status"], cmd_schedule_status))
+    app.add_handler(CommandHandler("scheduled", cmd_scheduled))
+    app.add_handler(CommandHandler("cancelqueue", cmd_cancelqueue))
+    app.add_handler(CommandHandler("skipped", cmd_skipped))
+    app.add_handler(CommandHandler("restartskipped", cmd_restartskipped))
 
     app.add_handler(CallbackQueryHandler(on_setup_callback, pattern="^setup_"))
     app.add_handler(CallbackQueryHandler(on_help_callback, pattern="^help:"))
