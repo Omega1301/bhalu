@@ -72,6 +72,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("BhaluBot")
+logger.info("[STARTUP 1/7] BHALU file loaded; Python imports completed.")
 
 # ==================== KEEP-ALIVE SERVER & 5-MIN PINGER ====================
 web_app = Flask(__name__)
@@ -89,6 +90,7 @@ def ping():
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
+    logger.info("[STARTUP 3/7] Flask keep-alive server starting on port %s.", port)
     web_app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
@@ -3224,7 +3226,4 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
                 await app.bot.send_message(chat_id=chat_id, text=r.get('text_content') or '')
         else:
             types = {r['media_type'] for r in fresh if r['media_type'] in ('photo','video','long_video')}
-            mixed_media = len(types) > 1
-
-            # Same media type: keep the existing topic routing and album behaviour.
-            # Mixed types: send every item separately and route i
+            mixed_media = len(typ
