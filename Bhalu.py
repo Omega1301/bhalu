@@ -284,6 +284,10 @@ def init_db():
             )
         """)
         _add_column_if_missing(cur, "schedule_deliveries", "user_id INTEGER DEFAULT 0")
+        # Upgrade older persistent Render databases that created this table
+        # before the error_msg column was introduced.
+        _add_column_if_missing(cur, "schedule_deliveries", "error_msg TEXT DEFAULT ''")
+        _add_column_if_missing(cur, "schedule_deliveries", "updated_at TEXT")
 
 
 # ==================== HELPER FUNCTIONS ====================
@@ -3227,10 +3231,4 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
             elif typ == 'video': increment_stat(chat_id, 'stats_videos')
             elif typ == 'long_video': increment_stat(chat_id, 'stats_long')
     except RetryAfter as e:
-        await asyncio.sleep(min(float(e.retry_after)+1, MAX_RETRY_AFTER))
-        raise
-    except TelegramError as e:
-        now_s = datetime.now(timezone.utc).isoformat()
-        with db_ctx() as conn:
-            for r in fresh:
-                conn.execute("UPDATE schedule_deliveries SET status='skipped', error
+        await asyncio
