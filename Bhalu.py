@@ -155,6 +155,10 @@ def init_db():
         _add_column_if_missing(cur, "groups", "last_stats_sent_at INTEGER DEFAULT 0")
         cur.execute("UPDATE groups SET is_active = 1 WHERE is_active IS NULL")
 
+        # Channels are stored separately: channels do not have forum topics or member moderation.
+        cur.execute(""" CREATE TABLE IF NOT EXISTS channels ( chat_id INTEGER PRIMARY KEY, title TEXT, is_active INTEGER DEFAULT 1, added_by TEXT, joined_at TEXT, posts_total INTEGER DEFAULT 0, photos_total INTEGER DEFAULT 0, videos_total INTEGER DEFAULT 0, documents_total INTEGER DEFAULT 0, edited_total INTEGER DEFAULT 0, last_post_id INTEGER DEFAULT 0 ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS channel_posts ( chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, media_type TEXT DEFAULT 'text', content_hash TEXT DEFAULT '', created_at TEXT, edited_at TEXT, PRIMARY KEY(chat_id, message_id) ) """)
+
         cur.execute(""" CREATE TABLE IF NOT EXISTS media_items ( id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, item_type TEXT, unique_key TEXT, topic_id INTEGER, posted_msg_id INTEGER, is_admin INTEGER DEFAULT 0, UNIQUE(chat_id, item_type, unique_key) ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
@@ -293,18 +297,20 @@ async def is_user_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_i
 
 
 async def get_admin_groups_for_user(bot, user_id: int) -> list[dict]:
+    """Return admin-managed groups and channels for the DM scheduler."""
     with db_ctx() as conn:
-        all_groups = [dict(r) for r in conn.execute("SELECT * FROM groups WHERE is_active = 1 ORDER BY title ASC").fetchall()]
-
+        groups = [dict(r) for r in conn.execute("SELECT * FROM groups WHERE is_active = 1 ORDER BY title ASC").fetchall()]
+        channels = [dict(r) for r in conn.execute("SELECT * FROM channels WHERE is_active = 1 ORDER BY title ASC").fetchall()]
+    targets = [{**g, "target_type": "group"} for g in groups]
+    targets += [{**c, "target_type": "channel"} for c in channels]
     if is_owner(user_id):
-        return all_groups
-
+        return targets
     eligible = []
-    for g in all_groups:
+    for target in targets:
         try:
-            member = await bot.get_chat_member(g["chat_id"], user_id)
+            member = await bot.get_chat_member(target["chat_id"], user_id)
             if member.status in ("administrator", "creator"):
-                eligible.append(g)
+                eligible.append(target)
         except TelegramError:
             continue
     return eligible
@@ -467,6 +473,28 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     chat = result.chat
+    if chat.type == "channel":
+        new_status = result.new_chat_member.status
+        old_status = result.old_chat_member.status
+        if new_status in ("administrator", "member") and old_status in ("left", "kicked"):
+            with db_ctx() as conn:
+                conn.execute(
+                    "INSERT INTO channels(chat_id,title,is_active,added_by,joined_at) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,is_active=1",
+                    (chat.id, chat.title or "Unnamed Channel", 1,
+                     str(result.from_user.id), datetime.now(timezone.utc).isoformat()),
+                )
+            await notify_owner(
+                context,
+                f"📢 <b>BHALU added to channel</b>\n"
+                f"Name: {esc(chat.title)}\nID: <code>{chat.id}</code>\n"
+                f"Added by: <code>{result.from_user.id}</code>"
+            )
+        elif new_status in ("left", "kicked"):
+            with db_ctx() as conn:
+                conn.execute("UPDATE channels SET is_active=0 WHERE chat_id=?", (chat.id,))
+            await notify_owner(context, f"⚠️ BHALU removed from channel: {esc(chat.title)} (<code>{chat.id}</code>)")
+        return
     if chat.type not in ("group", "supergroup"):
         return
 
@@ -628,6 +656,13 @@ async def on_chat_join_request(update: Update, context: ContextTypes.DEFAULT_TYP
 
     chat = req.chat
     user = req.from_user
+    if chat.type == "channel":
+        try:
+            await context.bot.approve_chat_join_request(chat_id=chat.id, user_id=user.id)
+            logger.info("CHANNEL JOIN REQUEST AUTO-APPROVED: %s / %s", chat.id, user.id)
+        except TelegramError as e:
+            logger.warning("Channel join request auto-approval failed for %s/%s: %s", chat.id, user.id, e)
+        return
     ensure_group(chat.id, chat.title or "Unnamed")
     grp = get_group(chat.id) or {}
 
@@ -1475,10 +1510,77 @@ async def _transfer_worker( context_or_app, grp: dict, status_msg_id: int, src_c
         active_transfers.pop(chat_id, None)
 
 
+async def _channel_transfer_worker(bot, user_id: int, target_chat_id: int, source_chat_id: int, start_id: int, end_id: int, status_message_id: int):
+    transferred = skipped = 0
+    for message_id in range(start_id, end_id + 1):
+        try:
+            await bot.copy_message(chat_id=target_chat_id, from_chat_id=source_chat_id,
+                                   message_id=message_id)
+            transferred += 1
+        except RetryAfter as e:
+            await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
+            try:
+                await bot.copy_message(chat_id=target_chat_id, from_chat_id=source_chat_id,
+                                       message_id=message_id)
+                transferred += 1
+            except TelegramError as retry_error:
+                skipped += 1
+                logger.warning("Channel transfer retry failed for %s: %s", message_id, retry_error)
+        except TelegramError as e:
+            skipped += 1
+            logger.warning("Channel transfer failed for %s: %s", message_id, e)
+        await asyncio.sleep(0.15)
+        if (message_id - start_id + 1) % 100 == 0:
+            try:
+                await bot.send_message(user_id,
+                    f"📢 Channel transfer progress: {transferred} sent, {skipped} skipped.")
+            except TelegramError:
+                pass
+    try:
+        await bot.send_message(user_id,
+            f"✅ <b>Channel Transfer Complete</b>\nSent: <b>{transferred}</b>\nSkipped: <b>{skipped}</b>",
+            parse_mode="HTML")
+    except TelegramError:
+        pass
+
+
 async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
     msg = update.effective_message
+
+    # Channel destination transfer is started privately: /transfer <channel_id>.
+    # The source range is still selected in its source group with /setstart and /setend.
+    if chat.type == "private" and context.args:
+        try:
+            target_chat_id = int(context.args[0])
+        except (TypeError, ValueError):
+            await msg.reply_text("⚠️ Channel ID number sahi nahi hai. Example: <code>/transfer -1001234567890</code>", parse_mode="HTML")
+            return
+        with db_ctx() as conn:
+            channel = conn.execute("SELECT * FROM channels WHERE chat_id=? AND is_active=1", (target_chat_id,)).fetchone()
+            state = conn.execute("SELECT * FROM transfer_state WHERE user_id=?", (user.id,)).fetchone()
+        if not channel:
+            await msg.reply_text("⚠️ Ye channel BHALU ke registered active channels mein nahi mila.")
+            return
+        if not state or not state["source_chat_id"] or not state["start_msg_id"] or not state["end_msg_id"]:
+            await msg.reply_text("Pehle source group mein media range par reply karke /setstart aur /setend set karein.")
+            return
+        try:
+            member = await context.bot.get_chat_member(target_chat_id, user.id)
+            bot_member = await context.bot.get_chat_member(target_chat_id, context.bot.id)
+            if member.status not in ("administrator", "creator") or bot_member.status != "administrator":
+                await msg.reply_text("⚠️ Aap channel admin aur BHALU channel admin hona chahiye.")
+                return
+        except TelegramError as e:
+            await msg.reply_text(f"⚠️ Channel admin check fail hua: <code>{esc(e)}</code>", parse_mode="HTML")
+            return
+        start_id = min(state["start_msg_id"], state["end_msg_id"])
+        end_id = max(state["start_msg_id"], state["end_msg_id"])
+        await msg.reply_text(f"🚀 Channel transfer start!\nRange: {start_id}–{end_id}. Source messages delete nahi honge.")
+        asyncio.create_task(_channel_transfer_worker(context.bot, user.id, target_chat_id,
+                           state["source_chat_id"], start_id, end_id, msg.message_id))
+        return
 
     if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
         return
@@ -1675,7 +1777,7 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
 # ==================== BULK MEDIA SCHEDULER (GROUP ADMINS IN BHALU DM ONLY) ====================
 def _get_selected_group_ids_for_user(user_id: int) -> list:
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT s.chat_id FROM user_schedule_groups s JOIN groups g ON s.chat_id = g.chat_id WHERE s.user_id = ? AND g.is_active = 1 ORDER BY g.title ASC """, (user_id,)).fetchall()
+        rows = conn.execute(""" SELECT s.chat_id FROM user_schedule_groups s WHERE s.user_id = ? AND ( EXISTS (SELECT 1 FROM groups g WHERE g.chat_id=s.chat_id AND g.is_active=1) OR EXISTS (SELECT 1 FROM channels c WHERE c.chat_id=s.chat_id AND c.is_active=1) ) ORDER BY s.chat_id """, (user_id,)).fetchall()
         return [r["chat_id"] for r in rows]
 
 
@@ -1685,8 +1787,9 @@ def _build_schedule_keyboard(user_id: int, eligible_groups: list[dict]) -> Inlin
     for g in eligible_groups:
         cid = g["chat_id"]
         mark = "✅" if cid in selected else "⬜"
-        title = (g["title"] or str(cid))[:28]
-        rows.append([InlineKeyboardButton(f"{mark} {title}", callback_data=f"sched:toggle:{cid}")])
+        title = (g["title"] or str(cid))[:25]
+        prefix = "📢" if g.get("target_type") == "channel" else "👥"
+        rows.append([InlineKeyboardButton(f"{mark} {prefix} {title}", callback_data=f"sched:toggle:{cid}")])
 
     rows.append([
         InlineKeyboardButton("☑️ Select All", callback_data="sched:all"),
@@ -1710,8 +1813,8 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not eligible_groups:
         await update.message.reply_text(
             "❌ <b>Access Denied!</b>\n"
-            "<code>/schedule</code> sirf Group Admins use kar sakte hain.\n"
-            "Pehle kisi group me Bhalu ko add karke <code>/start</code> chalayein aur confirm karein ki aap us group ke Admin hain.",
+            "<code>/schedule</code> group/channel admins use kar sakte hain.\n"
+            "BHALU ko group ya channel mein admin banayein; phir DM se destinations select karein.",
             parse_mode="HTML",
         )
         return
@@ -1728,8 +1831,8 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🗓️ <b>Media Scheduler Setup (DM)</b>\n\n"
         f"• <b>Engine Status:</b> {state_label}\n"
-        f"• <b>Your Admin Groups:</b> {len(eligible_groups)}\n"
-        f"• <b>Selected Groups:</b> {selected_count}\n\n"
+        f"• <b>Your Admin Destinations:</b> {len(eligible_groups)}\n"
+        f"• <b>Selected Destinations:</b> {selected_count}\n\n"
         f"Neeche se ek ya multiple groups select karein. Selection ke baad isi DM mein photos/videos bhej dein. BHALU 10-media albums sab selected groups mein ek saath bhejega, har album ke beech 1 minute rukega:",
         reply_markup=_build_schedule_keyboard(user.id, eligible_groups),
         parse_mode="HTML",
@@ -1896,7 +1999,7 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, g.title, i.media_type FROM schedule_deliveries d LEFT JOIN groups g ON d.chat_id = g.chat_id LEFT JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'pending' AND d.user_id = ? ORDER BY d.item_id ASC, d.delivery_id ASC LIMIT 20 """, (uid,)).fetchall()
+        rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, g.title, i.media_type FROM schedule_deliveries d LEFT JOIN groups g ON d.chat_id = g.chat_id LEFT JOIN channels c ON d.chat_id = c.chat_id LEFT JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'pending' AND d.user_id = ? ORDER BY d.item_id ASC, d.delivery_id ASC LIMIT 20 """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("✅ Koi pending scheduled delivery nahi bachi hai.")
@@ -1905,7 +2008,7 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["🕒 <b>Next 20 Pending Deliveries (1-minute batch interval):</b>\n"]
     for idx, r in enumerate(rows, start=1):
         lines.append(
-            f"{idx}. Batch #{r['batch_id']} | Item #{r['item_id']} ({r['media_type']}) ➡️ <b>{esc(r['title'] or 'Group')}</b>"
+            f"{idx}. Batch #{r['batch_id']} | Item #{r['item_id']} ({r['media_type']}) ➡️ <b>{esc(r['title'] or 'Destination')}</b>"
         )
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
@@ -1969,7 +2072,7 @@ async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, d.error_msg, g.title, i.media_type FROM schedule_deliveries d LEFT JOIN groups g ON d.chat_id = g.chat_id LEFT JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'skipped' AND d.user_id = ? ORDER BY d.delivery_id DESC LIMIT 25 """, (uid,)).fetchall()
+        rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, d.error_msg, g.title, i.media_type FROM schedule_deliveries d LEFT JOIN groups g ON d.chat_id = g.chat_id LEFT JOIN channels c ON d.chat_id = c.chat_id LEFT JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'skipped' AND d.user_id = ? ORDER BY d.delivery_id DESC LIMIT 25 """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("✅ Koi skipped/failed delivery nahi hai!")
@@ -1978,7 +2081,7 @@ async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = [f"⚠️ <b>Skipped Deliveries (Latest {len(rows)}):</b>\n"]
     for r in rows:
         lines.append(
-            f"• ID #{r['delivery_id']} | Batch #{r['batch_id']} ({r['media_type']}) ➡️ <b>{esc(r['title'] or 'Group')}</b>\n"
+            f"• ID #{r['delivery_id']} | Batch #{r['batch_id']} ({r['media_type']}) ➡️ <b>{esc(r['title'] or 'Destination')}</b>\n"
             f" Reason: <code>{esc(r['error_msg'][:80])}</code>"
         )
     lines.append("\nSabko retry karne ke liye <code>/restartskipped</code> bhejein.")
@@ -2709,8 +2812,15 @@ async def on_chat_join_request(update, context):
     req = update.chat_join_request
     if not req:
         return
+    if req.chat.type == 'channel':
+        try:
+            await context.bot.approve_chat_join_request(chat_id=req.chat.id, user_id=req.from_user.id)
+            logger.info('Channel join request auto-approved: %s / %s', req.chat.id, req.from_user.id)
+        except TelegramError as e:
+            logger.warning('Channel join request auto-approval failed: %s', e)
+        return
     ensure_group(req.chat.id, req.chat.title or 'Unnamed')
-    # Bot accounts deliberately remain pending; human requests are auto-approved.
+    # Bot accounts deliberately remain pending in groups; human requests are auto-approved.
     if req.from_user.is_bot:
         with db_ctx() as conn:
             conn.execute(
@@ -2930,6 +3040,9 @@ async def auto_stats_background_loop(app):
 async def _send_scheduled_album(app, batch_rows, chat_id):
     """Send same-type batches as albums; mixed photo/video batches as individual messages. Mixed items are deliberately sent to General one-by-one so BHALU's normal per-message media detector can classify and route each item independently. """
     grp = get_group(chat_id) or {}
+    with db_ctx() as conn:
+        channel_row = conn.execute("SELECT * FROM channels WHERE chat_id=? AND is_active=1", (chat_id,)).fetchone()
+    is_channel = bool(channel_row)
     rows = [dict(r) for r in batch_rows]
     # Exact duplicate guard using the existing per-group media index.
     fresh = []
@@ -2966,7 +3079,7 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
             # updates, so relying on BHALU to re-detect its own General-topic posts
             # would be unreliable; direct per-item topic routing is deterministic.
             thread_id = None
-            if not mixed_media and len(types) == 1:
+            if not is_channel and not mixed_media and len(types) == 1:
                 only_type = next(iter(types))
                 col = 'pics_topic' if only_type == 'photo' else ('long_videos_topic' if only_type == 'long_video' else 'videos_topic')
                 thread_id = grp.get(col)
@@ -2980,7 +3093,7 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
                     item_kwargs = {'chat_id': chat_id}
                     typ = r['media_type']
                     col = 'pics_topic' if typ == 'photo' else ('long_videos_topic' if typ == 'long_video' else 'videos_topic')
-                    item_thread_id = grp.get(col)
+                    item_thread_id = None if is_channel else grp.get(col)
                     if item_thread_id:
                         item_kwargs['message_thread_id'] = item_thread_id
                     if typ == 'photo':
@@ -3062,7 +3175,12 @@ async def scheduler_background_loop(app):
                 rows = [dict(r) for r in batch_rows]
                 with db_ctx() as conn:
                     groups = [r['chat_id'] for r in conn.execute("SELECT DISTINCT chat_id FROM schedule_deliveries WHERE item_id IN (%s) AND status='pending'" % ','.join('?'*len(rows)), [r['item_id'] for r in rows]).fetchall()]
-                await asyncio.gather(*[_send_scheduled_album(app, rows, cid) for cid in groups], return_exceptions=True)
+                results = await asyncio.gather(*[_send_scheduled_album(app, rows, cid) for cid in groups], return_exceptions=True)
+                for cid, result in zip(groups, results):
+                    if isinstance(result, Exception):
+                        logger.exception("Scheduled destination batch failed for %s: %s", cid, result)
+                for item in rows:
+                    await _delete_dm_source_if_fully_delivered(app.bot, item["item_id"])
                 await asyncio.sleep(60)
             else:
                 await asyncio.sleep(5)
@@ -3288,6 +3406,89 @@ async def on_edited_group_message(update, context):
 
 
 
+# ==================== CHANNEL POSTS ====================
+def _channel_post_kind(msg):
+    if msg.photo:
+        return "photo"
+    if msg.video:
+        return "video"
+    if msg.document:
+        return "document"
+    if msg.animation:
+        return "animation"
+    if msg.audio:
+        return "audio"
+    if msg.voice:
+        return "voice"
+    return "text"
+
+
+def _channel_post_fingerprint(msg):
+    media = msg.photo[-1] if msg.photo else (msg.video or msg.document or msg.animation or msg.audio)
+    file_id = getattr(media, "file_unique_id", "") if media else ""
+    body = (msg.text or msg.caption or "").strip()
+    return f"{_channel_post_kind(msg)}|{file_id}|{body}"[:4000]
+
+
+async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Record channel posts and media statistics. Channels have no ordinary member posts to moderate."""
+    msg = update.channel_post
+    if not msg:
+        return
+    chat = msg.chat
+    kind = _channel_post_kind(msg)
+    fingerprint = _channel_post_fingerprint(msg)
+    try:
+        with db_ctx() as conn:
+            conn.execute(
+                "INSERT INTO channels(chat_id,title,is_active,joined_at) VALUES(?,?,1,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,is_active=1",
+                (chat.id, chat.title or "Unnamed Channel", datetime.now(timezone.utc).isoformat()),
+            )
+            conn.execute(
+                "INSERT INTO channel_posts(chat_id,message_id,media_type,content_hash,created_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET "
+                "media_type=excluded.media_type,content_hash=excluded.content_hash",
+                (chat.id, msg.message_id, kind, fingerprint, datetime.now(timezone.utc).isoformat()),
+            )
+            count_col = {"photo":"photos_total", "video":"videos_total", "document":"documents_total"}.get(kind)
+            if count_col:
+                conn.execute(f"UPDATE channels SET posts_total=posts_total+1,{count_col}={count_col}+1,last_post_id=? WHERE chat_id=?", (msg.message_id, chat.id))
+            else:
+                conn.execute("UPDATE channels SET posts_total=posts_total+1,last_post_id=? WHERE chat_id=?", (msg.message_id, chat.id))
+        logger.info("CHANNEL POST RECORDED: %s | %s | %s", chat.id, msg.message_id, kind)
+    except Exception:
+        logger.exception("Failed to record channel post %s/%s", chat.id, msg.message_id)
+
+
+async def on_edited_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.edited_channel_post
+    if not msg:
+        return
+    kind = _channel_post_kind(msg)
+    fingerprint = _channel_post_fingerprint(msg)
+    try:
+        with db_ctx() as conn:
+            conn.execute(
+                "INSERT INTO channels(chat_id,title,is_active) VALUES(?,?,1) "
+                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,is_active=1",
+                (msg.chat.id, msg.chat.title or "Unnamed Channel"),
+            )
+            cur = conn.execute(
+                "UPDATE channel_posts SET media_type=?,content_hash=?,edited_at=? WHERE chat_id=? AND message_id=?",
+                (kind, fingerprint, datetime.now(timezone.utc).isoformat(), msg.chat.id, msg.message_id),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO channel_posts(chat_id,message_id,media_type,content_hash,created_at,edited_at) VALUES(?,?,?,?,?,?)",
+                    (msg.chat.id, msg.message_id, kind, fingerprint, datetime.now(timezone.utc).isoformat(), datetime.now(timezone.utc).isoformat()),
+                )
+            conn.execute("UPDATE channels SET edited_total=edited_total+1 WHERE chat_id=?", (msg.chat.id,))
+        logger.info("CHANNEL POST EDIT RECORDED: %s | %s", msg.chat.id, msg.message_id)
+    except Exception:
+        logger.exception("Failed to record edited channel post %s/%s", msg.chat.id, msg.message_id)
+
+
 # ==================== MAIN ENTRYPOINT ====================
 async def start_bot():
     logger.info("[STARTUP 4/7] Building Telegram application.")
@@ -3296,6 +3497,8 @@ async def start_bot():
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_chat_join_request))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_CHANNEL_POST, on_edited_channel_post), group=1)
 
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, on_non_admin_group_command),
@@ -3415,9 +3618,6 @@ def main():
     asyncio.run(start_bot())
 
 
-logger.info("========== CODE ENDED HERE: ALL BHALU FUNCTIONS LOADED; LAUNCHING BOT ==========")
-print("========== CODE ENDED HERE: ALL BHALU FUNCTIONS LOADED; LAUNCHING BOT ==========", flush=True)
-
 if __name__ == "__main__":
     logger.info("========== BHALU BOOT SEQUENCE BEGIN ==========")
     try:
@@ -3432,7 +3632,6 @@ if __name__ == "__main__":
         raise
 
 # ==================== BHALU BOT FINAL CODE END ====================
-logger.info("BHALU PROCESS EXITED: reached physical end of file (normal shutdown or bot stopped).")
-print("BHALU PROCESS EXITED: reached physical end of file.", flush=True)
+logger.info("BHALU PYTHON FILE REACHED ITS FINAL LINE.")
 
 # ****CODE END HERE****
