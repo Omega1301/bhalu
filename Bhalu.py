@@ -141,9 +141,38 @@ def init_db():
     with db_ctx() as conn:
         cur = conn.cursor()
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS bot_config ( key TEXT PRIMARY KEY, value TEXT ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_config (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS groups ( chat_id INTEGER PRIMARY KEY, title TEXT, locked_title TEXT, setup_mode TEXT DEFAULT 'pending', added_by TEXT, joined_at TEXT, pics_topic INTEGER, videos_topic INTEGER, long_videos_topic INTEGER, links_topic INTEGER, captions_topic INTEGER, pics_name TEXT DEFAULT 'Pics', videos_name TEXT DEFAULT 'Videos', long_videos_name TEXT DEFAULT 'Long Videos', links_name TEXT DEFAULT 'Links', captions_name TEXT DEFAULT 'Captions', stats_pics INTEGER DEFAULT 0, stats_videos INTEGER DEFAULT 0, stats_long INTEGER DEFAULT 0, stats_links INTEGER DEFAULT 0, stats_captions INTEGER DEFAULT 0 ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS groups (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT,
+                locked_title TEXT,
+                setup_mode TEXT DEFAULT 'pending',
+                added_by TEXT,
+                joined_at TEXT,
+                pics_topic INTEGER,
+                videos_topic INTEGER,
+                long_videos_topic INTEGER,
+                links_topic INTEGER,
+                captions_topic INTEGER,
+                pics_name TEXT DEFAULT 'Pics',
+                videos_name TEXT DEFAULT 'Videos',
+                long_videos_name TEXT DEFAULT 'Long Videos',
+                links_name TEXT DEFAULT 'Links',
+                captions_name TEXT DEFAULT 'Captions',
+                stats_pics INTEGER DEFAULT 0,
+                stats_videos INTEGER DEFAULT 0,
+                stats_long INTEGER DEFAULT 0,
+                stats_links INTEGER DEFAULT 0,
+                stats_captions INTEGER DEFAULT 0
+            )
+        """)
 
         _add_column_if_missing(cur, "groups", "is_active INTEGER DEFAULT 1")
         _add_column_if_missing(cur, "groups", "rules_text TEXT DEFAULT ''")
@@ -153,30 +182,115 @@ def init_db():
         _add_column_if_missing(cur, "groups", "last_stats_sent_at INTEGER DEFAULT 0")
         cur.execute("UPDATE groups SET is_active = 1 WHERE is_active IS NULL")
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS media_items ( id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, item_type TEXT, unique_key TEXT, topic_id INTEGER, posted_msg_id INTEGER, is_admin INTEGER DEFAULT 0, UNIQUE(chat_id, item_type, unique_key) ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                item_type TEXT,
+                unique_key TEXT,
+                topic_id INTEGER,
+                posted_msg_id INTEGER,
+                is_admin INTEGER DEFAULT 0,
+                UNIQUE(chat_id, item_type, unique_key)
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS warnings (
+                chat_id INTEGER,
+                user_id INTEGER,
+                count INTEGER DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS transfer_state ( user_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS transfer_state (
+                user_id INTEGER PRIMARY KEY,
+                source_chat_id INTEGER,
+                start_msg_id INTEGER,
+                end_msg_id INTEGER
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS active_transfer_jobs ( target_chat_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER, current_msg_id INTEGER, transferred INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, status_msg_id INTEGER DEFAULT 0, running INTEGER DEFAULT 1 ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS active_transfer_jobs (
+                target_chat_id INTEGER PRIMARY KEY,
+                source_chat_id INTEGER,
+                start_msg_id INTEGER,
+                end_msg_id INTEGER,
+                current_msg_id INTEGER,
+                transferred INTEGER DEFAULT 0,
+                skipped INTEGER DEFAULT 0,
+                status_msg_id INTEGER DEFAULT 0,
+                running INTEGER DEFAULT 1
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS join_requests ( chat_id INTEGER, user_id INTEGER, created_at TEXT, PRIMARY KEY (chat_id, user_id) ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS join_requests (
+                chat_id INTEGER,
+                user_id INTEGER,
+                created_at TEXT,
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS user_schedule_groups ( user_id INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, chat_id) ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_schedule_groups (
+                user_id INTEGER,
+                chat_id INTEGER,
+                PRIMARY KEY (user_id, chat_id)
+            )
+        """)
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS schedule_batches ( batch_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER DEFAULT 0, name TEXT, created_at TEXT, status TEXT DEFAULT 'active' ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS schedule_batches (
+                batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER DEFAULT 0,
+                name TEXT,
+                created_at TEXT,
+                status TEXT DEFAULT 'active'
+            )
+        """)
         _add_column_if_missing(cur, "schedule_batches", "user_id INTEGER DEFAULT 0")
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS schedule_items ( item_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER, user_id INTEGER DEFAULT 0, media_type TEXT, file_id TEXT, file_unique_id TEXT, caption TEXT, text_content TEXT, created_at TEXT ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS schedule_items (
+                item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER,
+                user_id INTEGER DEFAULT 0,
+                media_type TEXT,
+                file_id TEXT,
+                file_unique_id TEXT,
+                caption TEXT,
+                text_content TEXT,
+                created_at TEXT
+            )
+        """)
         _add_column_if_missing(cur, "schedule_items", "user_id INTEGER DEFAULT 0")
+        _add_column_if_missing(cur, "schedule_items", "source_chat_id INTEGER DEFAULT 0")
+        _add_column_if_missing(cur, "schedule_items", "source_message_id INTEGER DEFAULT 0")
 
-        cur.execute(""" CREATE TABLE IF NOT EXISTS schedule_deliveries ( delivery_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER, item_id INTEGER, user_id INTEGER DEFAULT 0, chat_id INTEGER, status TEXT DEFAULT 'pending', error_msg TEXT DEFAULT '', updated_at TEXT, UNIQUE(item_id, chat_id) ) """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS schedule_deliveries (
+                delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER,
+                item_id INTEGER,
+                user_id INTEGER DEFAULT 0,
+                chat_id INTEGER,
+                status TEXT DEFAULT 'pending',
+                error_msg TEXT DEFAULT '',
+                updated_at TEXT,
+                UNIQUE(item_id, chat_id)
+            )
+        """)
         # Safe migrations for databases created by older BHALU versions.
         # CREATE TABLE IF NOT EXISTS does not add columns to an existing table.
         _add_column_if_missing(cur, "schedule_deliveries", "user_id INTEGER DEFAULT 0")
         _add_column_if_missing(cur, "schedule_deliveries", "error_msg TEXT DEFAULT ''")
         _add_column_if_missing(cur, "schedule_deliveries", "updated_at TEXT")
+        _add_column_if_missing(cur, "active_transfer_jobs", "delete_source INTEGER DEFAULT 0")
         cur.execute("UPDATE schedule_deliveries SET error_msg = '' WHERE error_msg IS NULL")
 
 
@@ -235,7 +349,10 @@ def ensure_group(chat_id: int, title: str = "Unknown Group", added_by: str = "Un
         if not row:
             now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             conn.execute(
-                """ INSERT INTO groups (chat_id, title, locked_title, added_by, joined_at, is_active) VALUES (?, ?, ?, ?, ?, 1) """,
+                """
+                INSERT INTO groups (chat_id, title, locked_title, added_by, joined_at, is_active)
+                VALUES (?, ?, ?, ?, ?, 1)
+                """,
                 (chat_id, title, title, added_by, now),
             )
             return True
@@ -397,7 +514,13 @@ def has_external_group_or_bot_link(text: str) -> bool:
 
 
 # ==================== WARNING & PUNISHMENT SYSTEM (CLEAN MESSAGES) ====================
-async def issue_warning( update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, user, is_external_link: bool = False, ):
+async def issue_warning(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user,
+    is_external_link: bool = False,
+):
     with db_ctx() as conn:
         row = conn.execute(
             "SELECT count FROM warnings WHERE chat_id = ? AND user_id = ?",
@@ -405,7 +528,11 @@ async def issue_warning( update: Update, context: ContextTypes.DEFAULT_TYPE, cha
         ).fetchone()
         new_count = (row["count"] if row else 0) + 1
         conn.execute(
-            """ INSERT INTO warnings (chat_id, user_id, count) VALUES (?, ?, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET count = excluded.count """,
+            """
+            INSERT INTO warnings (chat_id, user_id, count)
+            VALUES (?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET count = excluded.count
+            """,
             (chat_id, user.id, new_count),
         )
 
@@ -732,6 +859,7 @@ HELP_SECTIONS = {
         "1. Source group me pehle media par reply karke <code>/setstart</code> bhejein.\n"
         "2. Aakhiri media par reply karke <code>/setend</code> bhejein.\n"
         "3. Destination group me jaakar <code>/transfer</code> chalayein.\n"
+        "• <code>/selftransfer</code> — Isi group ke set kiye range ko topics me sort karein; successful original auto-delete hoga.\n"
         "• <code>/tstatus</code> — Live transfer progress | <code>/stoptransfer</code> — Transfer rokein.\n"
         "• <b>DM Scheduler (Group Admins):</b> Bhalu ke DM me <code>/schedule</code> bhejkar media queue karein."
     ),
@@ -822,7 +950,11 @@ async def cmd_setexit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== GROUP STATISTICS & /setcount & 6-HOUR AUTO UPDATE ====================
-async def format_group_stats_message( context: ContextTypes.DEFAULT_TYPE, chat_id: int, header: str = "📊 <b>Group Media Statistics</b>", ) -> str:
+async def format_group_stats_message(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    header: str = "📊 <b>Group Media Statistics</b>",
+) -> str:
     grp = get_group(chat_id) or {}
     pics = int(grp.get("stats_pics") or 0)
     videos = int(grp.get("stats_videos") or 0)
@@ -1237,9 +1369,9 @@ async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
             m_count = "?"
         lines.append(
             f"• <b>{esc(r['title'])}</b> (<code>{r['chat_id']}</code>)\n"
-            f" 👥 Members: {m_count} | Mode: {r['setup_mode']}\n"
-            f" 👤 Added by: {r['added_by']}\n"
-            f" 📈 Sorted: Pics({r['stats_pics']}) | Vid({r['stats_videos']}) | Long({r['stats_long']})\n"
+            f"  👥 Members: {m_count} | Mode: {r['setup_mode']}\n"
+            f"  👤 Added by: {r['added_by']}\n"
+            f"  📈 Sorted: Pics({r['stats_pics']}) | Vid({r['stats_videos']}) | Long({r['stats_long']})\n"
         )
 
     full_text = "\n".join(lines)
@@ -1308,7 +1440,13 @@ async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     start_id = msg.reply_to_message.message_id
     with db_ctx() as conn:
         conn.execute(
-            """ INSERT INTO transfer_state (user_id, source_chat_id, start_msg_id) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET source_chat_id = excluded.source_chat_id, start_msg_id = excluded.start_msg_id """,
+            """
+            INSERT INTO transfer_state (user_id, source_chat_id, start_msg_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                source_chat_id = excluded.source_chat_id,
+                start_msg_id = excluded.start_msg_id
+            """,
             (user.id, chat.id, start_id),
         )
 
@@ -1350,7 +1488,13 @@ async def cmd_setend(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         end_id = msg.reply_to_message.message_id
         conn.execute(
-            """ INSERT INTO transfer_state (user_id, source_chat_id, end_msg_id) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET source_chat_id = excluded.source_chat_id, end_msg_id = excluded.end_msg_id """,
+            """
+            INSERT INTO transfer_state (user_id, source_chat_id, end_msg_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                source_chat_id = excluded.source_chat_id,
+                end_msg_id = excluded.end_msg_id
+            """,
             (user.id, chat.id, end_id),
         )
 
@@ -1366,11 +1510,38 @@ async def cmd_setend(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_delete(notice)
 
 
-def _save_transfer_job_db( target_chat_id: int, source_chat_id: int, start_id: int, end_id: int, current_id: int, transferred: int, skipped: int, status_msg_id: int, running: int = 1, ):
+def _save_transfer_job_db(
+    target_chat_id: int,
+    source_chat_id: int,
+    start_id: int,
+    end_id: int,
+    current_id: int,
+    transferred: int,
+    skipped: int,
+    status_msg_id: int,
+    running: int = 1,
+    delete_source: int = 0,
+):
     with db_ctx() as conn:
         conn.execute(
-            """ INSERT INTO active_transfer_jobs ( target_chat_id, source_chat_id, start_msg_id, end_msg_id, current_msg_id, transferred, skipped, status_msg_id, running ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(target_chat_id) DO UPDATE SET source_chat_id = excluded.source_chat_id, start_msg_id = excluded.start_msg_id, end_msg_id = excluded.end_msg_id, current_msg_id = excluded.current_msg_id, transferred = excluded.transferred, skipped = excluded.skipped, status_msg_id = excluded.status_msg_id, running = excluded.running """,
-            (target_chat_id, source_chat_id, start_id, end_id, current_id, transferred, skipped, status_msg_id, running),
+            """
+            INSERT INTO active_transfer_jobs (
+                target_chat_id, source_chat_id, start_msg_id, end_msg_id,
+                current_msg_id, transferred, skipped, status_msg_id, running, delete_source
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(target_chat_id) DO UPDATE SET
+                source_chat_id = excluded.source_chat_id,
+                start_msg_id = excluded.start_msg_id,
+                end_msg_id = excluded.end_msg_id,
+                current_msg_id = excluded.current_msg_id,
+                transferred = excluded.transferred,
+                skipped = excluded.skipped,
+                status_msg_id = excluded.status_msg_id,
+                running = excluded.running,
+                delete_source = excluded.delete_source
+            """,
+            (target_chat_id, source_chat_id, start_id, end_id, current_id, transferred, skipped, status_msg_id, running, delete_source),
         )
 
 
@@ -1379,7 +1550,17 @@ def _delete_transfer_job_db(target_chat_id: int):
         conn.execute("DELETE FROM active_transfer_jobs WHERE target_chat_id = ?", (target_chat_id,))
 
 
-async def _transfer_worker( context_or_app, grp: dict, status_msg_id: int, src_chat_id: int, start_id: int, end_id: int, resume_from: int = None, init_transferred: int = 0, init_skipped: int = 0, ):
+async def _transfer_worker(
+    context_or_app,
+    grp: dict,
+    status_msg_id: int,
+    src_chat_id: int,
+    start_id: int,
+    end_id: int,
+    resume_from: int = None,
+    init_transferred: int = 0,
+    init_skipped: int = 0,
+):
     bot = context_or_app.bot
     chat_id = grp["chat_id"]
     transferred = init_transferred
@@ -1525,6 +1706,40 @@ async def cmd_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     asyncio.create_task(_transfer_worker(context, grp, status_msg.message_id, src_chat_id, start_id, end_id))
 
 
+async def cmd_selftransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Route media within this same group and delete each original only after successful routing."""
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
+        return
+    if active_transfers.get(chat.id, {}).get("running"):
+        await msg.reply_text("⏳ Is group me pehle se transfer chal raha hai. <code>/tstatus</code> check karein.", parse_mode="HTML")
+        return
+    with db_ctx() as conn:
+        state = conn.execute("SELECT * FROM transfer_state WHERE user_id = ?", (user.id,)).fetchone()
+    if not state or state["source_chat_id"] != chat.id or not state["start_msg_id"] or not state["end_msg_id"]:
+        await msg.reply_text(
+            "⚠️ Isi group me pehle media par reply karke <code>/setstart</code>, "
+            "aur aakhiri media par reply karke <code>/setend</code> karein.", parse_mode="HTML"
+        )
+        return
+    grp = get_group(chat.id)
+    if not grp:
+        await msg.reply_text("⚠️ Pehle is group me BHALU ka setup complete karein.", parse_mode="HTML")
+        return
+    start_id = min(state["start_msg_id"], state["end_msg_id"])
+    end_id = max(state["start_msg_id"], state["end_msg_id"])
+    active_transfers[chat.id] = {"running": True, "current": start_id, "start": start_id,
+                                 "end": end_id, "transferred": 0, "skipped": 0, "delete_source": True}
+    status = await msg.reply_text(
+        f"♻️ <b>Self Transfer Started!</b>\nRange: <code>{start_id}</code> se <code>{end_id}</code> tak.\n"
+        "Successful media ka original message transfer hote hi delete hoga.", parse_mode="HTML"
+    )
+    _save_transfer_job_db(chat.id, chat.id, start_id, end_id, start_id, 0, 0, status.message_id, 1, 1)
+    asyncio.create_task(_transfer_worker(context, grp, status.message_id, chat.id, start_id, end_id, delete_source=True))
+
+
 async def cmd_tstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -1572,7 +1787,15 @@ async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== CORE ROUTING & ADMIN PRIORITY DEDUP (NO CAPTIONS, 3 TOPICS ONLY) ====================
-async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, file_id: str, sender_is_admin: bool, fallback_general: bool = False, ) -> bool:
+async def route_media_item(
+    bot,
+    grp: dict,
+    item_type: str,
+    unique_key: str,
+    file_id: str,
+    sender_is_admin: bool,
+    fallback_general: bool = False,
+) -> bool:
     chat_id = grp["chat_id"]
     if item_type == "photo":
         target_topic = grp.get("pics_topic")
@@ -1616,7 +1839,13 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
 
         with db_ctx() as conn:
             conn.execute(
-                """ INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET posted_msg_id = excluded.posted_msg_id, is_admin = excluded.is_admin """,
+                """
+                INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET
+                    posted_msg_id = excluded.posted_msg_id,
+                    is_admin = excluded.is_admin
+                """,
                 (chat_id, item_type, unique_key, target_topic or 0, sent.message_id, 1 if sender_is_admin else 0),
             )
         if not replaced_existing:
@@ -1635,7 +1864,12 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
 # ==================== BULK MEDIA SCHEDULER (GROUP ADMINS IN BHALU DM ONLY) ====================
 def _get_selected_group_ids_for_user(user_id: int) -> list:
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT s.chat_id FROM user_schedule_groups s JOIN groups g ON s.chat_id = g.chat_id WHERE s.user_id = ? AND g.is_active = 1 ORDER BY g.title ASC """, (user_id,)).fetchall()
+        rows = conn.execute("""
+            SELECT s.chat_id FROM user_schedule_groups s
+            JOIN groups g ON s.chat_id = g.chat_id
+            WHERE s.user_id = ? AND g.is_active = 1
+            ORDER BY g.title ASC
+        """, (user_id,)).fetchall()
         return [r["chat_id"] for r in rows]
 
 
@@ -1772,7 +2006,16 @@ async def on_schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         pass
 
 
-def _enqueue_dm_item( user_id: int, selected_ids: list[int], media_type: str, file_id: str = "", file_unique_id: str = "", caption: str = "", text_content: str = "", ) -> tuple[int, int]:
+def _enqueue_dm_item(
+    user_id: int,
+    selected_ids: list[int],
+    media_type: str,
+    file_id: str = "",
+    file_unique_id: str = "",
+    caption: str = "",
+    text_content: str = "",
+    source_message_id: int = 0,
+) -> tuple[int, int]:
     if not selected_ids:
         return 0, 0
 
@@ -1790,14 +2033,20 @@ def _enqueue_dm_item( user_id: int, selected_ids: list[int], media_type: str, fi
             batch_id = draft["batch_id"]
 
         cur = conn.execute(
-            """ INSERT INTO schedule_items (batch_id, user_id, media_type, file_id, file_unique_id, caption, text_content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) """,
-            (batch_id, user_id, media_type, file_id, file_unique_id, caption, text_content, now_str),
+            """
+            INSERT INTO schedule_items (batch_id, user_id, media_type, file_id, file_unique_id, caption, text_content, created_at, source_chat_id, source_message_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (batch_id, user_id, media_type, file_id, file_unique_id, caption, text_content, now_str, user_id, source_message_id),
         )
         item_id = cur.lastrowid
 
         for cid in selected_ids:
             conn.execute(
-                """ INSERT OR IGNORE INTO schedule_deliveries (batch_id, item_id, user_id, chat_id, status, updated_at) VALUES (?, ?, ?, ?, 'pending', ?) """,
+                """
+                INSERT OR IGNORE INTO schedule_deliveries (batch_id, item_id, user_id, chat_id, status, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                """,
                 (batch_id, item_id, user_id, cid, now_str),
             )
 
@@ -1834,7 +2083,20 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT b.batch_id, b.name, COUNT(DISTINCT i.item_id) AS total_items, SUM(CASE WHEN d.status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt, SUM(CASE WHEN d.status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt, SUM(CASE WHEN d.status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt FROM schedule_batches b LEFT JOIN schedule_items i ON b.batch_id = i.batch_id LEFT JOIN schedule_deliveries d ON b.batch_id = d.batch_id WHERE b.user_id = ? GROUP BY b.batch_id ORDER BY b.batch_id DESC LIMIT 15 """, (uid,)).fetchall()
+        rows = conn.execute("""
+            SELECT b.batch_id, b.name,
+                   COUNT(DISTINCT i.item_id) AS total_items,
+                   SUM(CASE WHEN d.status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt,
+                   SUM(CASE WHEN d.status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt,
+                   SUM(CASE WHEN d.status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt
+            FROM schedule_batches b
+            LEFT JOIN schedule_items i ON b.batch_id = i.batch_id
+            LEFT JOIN schedule_deliveries d ON b.batch_id = d.batch_id
+            WHERE b.user_id = ?
+            GROUP BY b.batch_id
+            ORDER BY b.batch_id DESC
+            LIMIT 15
+        """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("📭 Aapki queue abhi khaali hai.")
@@ -1844,7 +2106,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for r in rows:
         lines.append(
             f"• <b>Batch #{r['batch_id']}</b> ({esc(r['name'])})\n"
-            f" 📦 Items: {r['total_items']} | ⏳ Pending: {r['pending_cnt'] or 0} | "
+            f"  📦 Items: {r['total_items']} | ⏳ Pending: {r['pending_cnt'] or 0} | "
             f"✅ Sent: {r['sent_cnt'] or 0} | ⚠️ Skipped: {r['skipped_cnt'] or 0}"
         )
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -1856,7 +2118,15 @@ async def cmd_scheduled(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, g.title, i.media_type FROM schedule_deliveries d LEFT JOIN groups g ON d.chat_id = g.chat_id LEFT JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'pending' AND d.user_id = ? ORDER BY d.item_id ASC, d.delivery_id ASC LIMIT 20 """, (uid,)).fetchall()
+        rows = conn.execute("""
+            SELECT d.delivery_id, d.batch_id, d.item_id, g.title, i.media_type
+            FROM schedule_deliveries d
+            LEFT JOIN groups g ON d.chat_id = g.chat_id
+            LEFT JOIN schedule_items i ON d.item_id = i.item_id
+            WHERE d.status = 'pending' AND d.user_id = ?
+            ORDER BY d.item_id ASC, d.delivery_id ASC
+            LIMIT 20
+        """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("✅ Koi pending scheduled delivery nahi bachi hai.")
@@ -1876,7 +2146,14 @@ async def cmd_schedule_status(update: Update, context: ContextTypes.DEFAULT_TYPE
     uid = update.effective_user.id
 
     with db_ctx() as conn:
-        stats = conn.execute(""" SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt, SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt, SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt FROM schedule_deliveries WHERE user_id = ? """, (uid,)).fetchone()
+        stats = conn.execute("""
+            SELECT
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt,
+                SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_cnt,
+                SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_cnt
+            FROM schedule_deliveries
+            WHERE user_id = ?
+        """, (uid,)).fetchone()
 
     paused = get_config(f"scheduler_paused_{uid}", "0") == "1"
     last_run = int(get_config("scheduler_last_run", "0") or "0")
@@ -1929,7 +2206,15 @@ async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     with db_ctx() as conn:
-        rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, d.error_msg, g.title, i.media_type FROM schedule_deliveries d LEFT JOIN groups g ON d.chat_id = g.chat_id LEFT JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'skipped' AND d.user_id = ? ORDER BY d.delivery_id DESC LIMIT 25 """, (uid,)).fetchall()
+        rows = conn.execute("""
+            SELECT d.delivery_id, d.batch_id, d.item_id, d.error_msg, g.title, i.media_type
+            FROM schedule_deliveries d
+            LEFT JOIN groups g ON d.chat_id = g.chat_id
+            LEFT JOIN schedule_items i ON d.item_id = i.item_id
+            WHERE d.status = 'skipped' AND d.user_id = ?
+            ORDER BY d.delivery_id DESC
+            LIMIT 25
+        """, (uid,)).fetchall()
 
     if not rows:
         await update.message.reply_text("✅ Koi skipped/failed delivery nahi hai!")
@@ -1939,7 +2224,7 @@ async def cmd_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for r in rows:
         lines.append(
             f"• ID #{r['delivery_id']} | Batch #{r['batch_id']} ({r['media_type']}) ➡️ <b>{esc(r['title'] or 'Group')}</b>\n"
-            f" Reason: <code>{esc(r['error_msg'][:80])}</code>"
+            f"  Reason: <code>{esc(r['error_msg'][:80])}</code>"
         )
     lines.append("\nSabko retry karne ke liye <code>/restartskipped</code> bhejein.")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -2026,7 +2311,15 @@ async def scheduler_background_loop(app: Application):
 
             if now_ts - last_run >= SCHEDULER_INTERVAL_SEC:
                 with db_ctx() as conn:
-                    pending_rows = conn.execute(""" SELECT d.delivery_id, d.batch_id, d.item_id, d.user_id, d.chat_id, i.media_type, i.file_id, i.file_unique_id, i.caption, i.text_content FROM schedule_deliveries d JOIN schedule_items i ON d.item_id = i.item_id WHERE d.status = 'pending' ORDER BY d.item_id ASC, d.delivery_id ASC LIMIT 25 """).fetchall()
+                    pending_rows = conn.execute("""
+                        SELECT d.delivery_id, d.batch_id, d.item_id, d.user_id, d.chat_id,
+                               i.media_type, i.file_id, i.file_unique_id, i.caption, i.text_content
+                        FROM schedule_deliveries d
+                        JOIN schedule_items i ON d.item_id = i.item_id
+                        WHERE d.status = 'pending'
+                        ORDER BY d.item_id ASC, d.delivery_id ASC
+                        LIMIT 25
+                    """).fetchall()
 
                 chosen = None
                 for r in pending_rows:
@@ -2042,11 +2335,17 @@ async def scheduler_background_loop(app: Application):
 
                     with db_ctx() as conn:
                         conn.execute(
-                            """ UPDATE schedule_deliveries SET status = ?, error_msg = ?, updated_at = ? WHERE delivery_id = ? """,
+                            """
+                            UPDATE schedule_deliveries
+                            SET status = ?, error_msg = ?, updated_at = ?
+                            WHERE delivery_id = ?
+                            """,
                             (new_status, err, now_str, chosen["delivery_id"]),
                         )
 
                     set_config("scheduler_last_run", str(int(time.time())))
+                    if success:
+                        await _delete_dm_source_if_fully_delivered(app.bot, chosen["item_id"])
                     if not success:
                         logger.warning(f"Scheduled delivery #{chosen['delivery_id']} skipped: {err}")
         except Exception as e:
@@ -2290,6 +2589,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
             file_id=photo.file_id,
             file_unique_id=photo.file_unique_id,
             caption=msg.caption or "",
+            source_message_id=msg.message_id,
         )
     elif msg.video:
         video = msg.video
@@ -2302,6 +2602,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
             file_id=video.file_id,
             file_unique_id=video.file_unique_id,
             caption=msg.caption or "",
+            source_message_id=msg.message_id,
         )
     elif msg.text:
         batch_id, count = _enqueue_dm_item(
@@ -2309,6 +2610,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
             selected_ids=selected,
             media_type="text",
             text_content=msg.text,
+            source_message_id=msg.message_id,
         )
     else:
         return
@@ -2563,6 +2865,7 @@ async def on_bot_startup(app: Application):
                     resume_from=job["current_msg_id"],
                     init_transferred=job["transferred"],
                     init_skipped=job["skipped"],
+                    delete_source=bool(job.get("delete_source", 0)),
                 )
             )
 
@@ -2836,7 +3139,9 @@ def increment_stat(chat_id: int, stat_col: str):
         return
     day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%Y-%m-%d')
     with db_ctx() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS daily_media_stats ( chat_id INTEGER, day TEXT, pics INTEGER DEFAULT 0, videos INTEGER DEFAULT 0, long_videos INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_media_stats (
+            chat_id INTEGER, day TEXT, pics INTEGER DEFAULT 0, videos INTEGER DEFAULT 0,
+            long_videos INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day))""")
         col = {'stats_pics':'pics', 'stats_videos':'videos', 'stats_long':'long_videos'}[stat_col]
         conn.execute(f'INSERT OR IGNORE INTO daily_media_stats(chat_id,day) VALUES(?,?)', (chat_id, day))
         conn.execute(f'UPDATE daily_media_stats SET {col}={col}+1 WHERE chat_id=? AND day=?', (chat_id, day))
@@ -2847,7 +3152,10 @@ async def auto_stats_background_loop(app):
     ist = timezone(timedelta(hours=5, minutes=30))
     while True:
         with db_ctx() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS daily_media_stats ( chat_id INTEGER, day TEXT, pics INTEGER DEFAULT 0, videos INTEGER DEFAULT 0, long_videos INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS daily_media_stats (
+                chat_id INTEGER, day TEXT, pics INTEGER DEFAULT 0, videos INTEGER DEFAULT 0,
+                long_videos INTEGER DEFAULT 0, failed INTEGER DEFAULT 0,
+                PRIMARY KEY(chat_id, day))""")
             cols = {r[1] for r in conn.execute('PRAGMA table_info(daily_media_stats)').fetchall()}
             if 'failed' not in cols:
                 conn.execute('ALTER TABLE daily_media_stats ADD COLUMN failed INTEGER DEFAULT 0')
@@ -2882,7 +3190,11 @@ async def auto_stats_background_loop(app):
 
 
 async def _send_scheduled_album(app, batch_rows, chat_id):
-    """Send same-type batches as albums; mixed photo/video batches as individual messages. Mixed items are deliberately sent to General one-by-one so BHALU's normal per-message media detector can classify and route each item independently. """
+    """Send same-type batches as albums; mixed photo/video batches as individual messages.
+
+    Mixed items are deliberately sent to General one-by-one so BHALU's normal
+    per-message media detector can classify and route each item independently.
+    """
     grp = get_group(chat_id) or {}
     rows = [dict(r) for r in batch_rows]
     # Exact duplicate guard using the existing per-group media index.
@@ -2915,435 +3227,4 @@ async def _send_scheduled_album(app, batch_rows, chat_id):
             mixed_media = len(types) > 1
 
             # Same media type: keep the existing topic routing and album behaviour.
-            # Mixed types: send every item separately and route it using its known
-            # source media_type. A bot cannot receive its own outgoing messages as
-            # updates, so relying on BHALU to re-detect its own General-topic posts
-            # would be unreliable; direct per-item topic routing is deterministic.
-            thread_id = None
-            if not mixed_media and len(types) == 1:
-                only_type = next(iter(types))
-                col = 'pics_topic' if only_type == 'photo' else ('long_videos_topic' if only_type == 'long_video' else 'videos_topic')
-                thread_id = grp.get(col)
-
-            send_kwargs = {'chat_id': chat_id}
-            if thread_id:
-                send_kwargs['message_thread_id'] = thread_id
-
-            if mixed_media:
-                for r in fresh:
-                    item_kwargs = {'chat_id': chat_id}
-                    typ = r['media_type']
-                    col = 'pics_topic' if typ == 'photo' else ('long_videos_topic' if typ == 'long_video' else 'videos_topic')
-                    item_thread_id = grp.get(col)
-                    if item_thread_id:
-                        item_kwargs['message_thread_id'] = item_thread_id
-                    if typ == 'photo':
-                        await app.bot.send_photo(photo=r['file_id'], **item_kwargs)
-                    elif typ in ('video', 'long_video'):
-                        await app.bot.send_video(video=r['file_id'], **item_kwargs)
-                    elif r.get('text_content'):
-                        await app.bot.send_message(text=r['text_content'], **item_kwargs)
-            elif len(media) == 1:
-                r = next(r for r in fresh if r['media_type'] in ('photo','video','long_video'))
-                if r['media_type'] == 'photo':
-                    await app.bot.send_photo(photo=r['file_id'], **send_kwargs)
-                else:
-                    await app.bot.send_video(video=r['file_id'], **send_kwargs)
-            else:
-                await app.bot.send_media_group(media=media, **send_kwargs)
-        now_s = datetime.now(timezone.utc).isoformat()
-        with db_ctx() as conn:
-            for r in fresh:
-                conn.execute("UPDATE schedule_deliveries SET status='sent', error_msg='', updated_at=? WHERE item_id=? AND chat_id=?", (now_s, r['item_id'], chat_id))
-                key = r.get('file_unique_id') or f"schedule_{r['item_id']}"
-                typ = r['media_type']
-                stat = 'stats_pics' if typ == 'photo' else ('stats_long' if typ == 'long_video' else 'stats_videos')
-                if typ in ('photo','video','long_video'):
-                    conn.execute('INSERT OR IGNORE INTO media_items(chat_id,item_type,unique_key,topic_id,posted_msg_id,is_admin) VALUES(?,?,?,?,?,1)',
-                                 (chat_id, typ, key, 0, 0))
-        for r in fresh:
-            typ = r['media_type']
-            if typ == 'photo': increment_stat(chat_id, 'stats_pics')
-            elif typ == 'video': increment_stat(chat_id, 'stats_videos')
-            elif typ == 'long_video': increment_stat(chat_id, 'stats_long')
-    except RetryAfter as e:
-        await asyncio.sleep(min(float(e.retry_after)+1, MAX_RETRY_AFTER))
-        raise
-    except TelegramError as e:
-        now_s = datetime.now(timezone.utc).isoformat()
-        with db_ctx() as conn:
-            for r in fresh:
-                conn.execute("UPDATE schedule_deliveries SET status='skipped', error_msg=?, updated_at=? WHERE item_id=? AND chat_id=?", (str(e)[:300], now_s, r['item_id'], chat_id))
-        increment_daily_failed(chat_id, len(fresh))
-
-
-async def scheduler_background_loop(app):
-    """Take the next ten DM media items and send the same album to all selected groups in parallel, then wait 60 sec."""
-    await asyncio.sleep(5)
-    while True:
-        try:
-            with db_ctx() as conn:
-                first = conn.execute("""SELECT i.* FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' ORDER BY i.item_id LIMIT 1""").fetchone()
-                if not first:
-                    batch_rows = []
-                else:
-                    batch_rows = conn.execute("""SELECT i.* FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' AND i.batch_id=? GROUP BY i.item_id ORDER BY i.item_id LIMIT 10""", (first['batch_id'],)).fetchall()
-                    pending_count = conn.execute("SELECT COUNT(DISTINCT i.item_id) FROM schedule_items i JOIN schedule_deliveries d ON d.item_id=i.item_id WHERE d.status='pending' AND i.batch_id=?", (first['batch_id'],)).fetchone()[0]
-                    last_created = batch_rows[-1]['created_at'] if batch_rows else None
-            if batch_rows:
-                # If fewer than ten items, allow a 60-second quiet period so the owner can send the rest of an album.
-                if pending_count < 10 and last_created:
-                    try:
-                        created = datetime.strptime(last_created, '%Y-%m-%d %H:%M UTC').replace(tzinfo=timezone.utc)
-                        if (datetime.now(timezone.utc)-created).total_seconds() < 60:
-                            await asyncio.sleep(5)
-                            continue
-                    except Exception:
-                        pass
-                rows = [dict(r) for r in batch_rows]
-                with db_ctx() as conn:
-                    groups = [r['chat_id'] for r in conn.execute("SELECT DISTINCT chat_id FROM schedule_deliveries WHERE item_id IN (%s) AND status='pending'" % ','.join('?'*len(rows)), [r['item_id'] for r in rows]).fetchall()]
-                await asyncio.gather(*[_send_scheduled_album(app, rows, cid) for cid in groups], return_exceptions=True)
-                await asyncio.sleep(60)
-            else:
-                await asyncio.sleep(5)
-        except Exception as e:
-            logger.exception(f'Scheduler loop error: {e}')
-            await asyncio.sleep(10)
-
-
-def increment_daily_failed(chat_id: int, amount: int = 1):
-    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%Y-%m-%d')
-    with db_ctx() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS daily_media_stats ( chat_id INTEGER, day TEXT, pics INTEGER DEFAULT 0, videos INTEGER DEFAULT 0, long_videos INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day))""")
-        cols = {r[1] for r in conn.execute('PRAGMA table_info(daily_media_stats)').fetchall()}
-        if 'failed' not in cols:
-            conn.execute('ALTER TABLE daily_media_stats ADD COLUMN failed INTEGER DEFAULT 0')
-        conn.execute('INSERT OR IGNORE INTO daily_media_stats(chat_id,day) VALUES(?,?)', (chat_id, day))
-        conn.execute('UPDATE daily_media_stats SET failed=failed+? WHERE chat_id=? AND day=?', (amount, chat_id, day))
-
-
-async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, start_id, end_id, resume_from=None, init_transferred=0, init_skipped=0):
-    """Copy media without forward attribution/captions; retry failed message IDs after first pass."""
-    bot = context_or_app.bot
-    target = grp['chat_id']
-    current = resume_from if resume_from is not None else start_id
-    transferred, skipped = init_transferred, init_skipped
-    failed_ids = []
-    retry_success = 0
-    last_report = time.monotonic()
-    async def process(mid):
-        nonlocal transferred, skipped
-        try:
-            temp = await bot.forward_message(chat_id=target, from_chat_id=src_chat_id, message_id=mid)
-            await safe_delete(temp)
-            if temp.photo:
-                f = temp.photo[-1]
-                ok = await route_media_item(bot, grp, 'photo', f.file_unique_id, f.file_id, True, fallback_general=True)
-                if ok: transferred += 1
-                else: return False
-            elif temp.video:
-                v = temp.video
-                typ = 'long_video' if (v.duration or 0)>LONG_VIDEO_SECONDS else 'video'
-                ok = await route_media_item(bot, grp, typ, v.file_unique_id, v.file_id, True, fallback_general=True)
-                if ok: transferred += 1
-                else: return False
-            else:
-                skipped += 1
-            return True
-        except RetryAfter as e:
-            await asyncio.sleep(min(float(e.retry_after)+1, MAX_RETRY_AFTER))
-            return await process(mid)
-        except TelegramError as e:
-            logger.info(f'Transfer message {mid} failed: {e}')
-            return False
-    try:
-        for mid in range(current, end_id+1):
-            if not active_transfers.get(target, {}).get('running', False):
-                break
-            active_transfers[target]['current'] = mid
-            ok = await process(mid)
-            if not ok:
-                failed_ids.append(mid)
-                skipped += 1
-            active_transfers[target]['transferred'] = transferred
-            active_transfers[target]['skipped'] = skipped
-            _save_transfer_job_db(target, src_chat_id, start_id, end_id, mid+1, transferred, skipped, status_msg_id, 1)
-            if time.monotonic()-last_report >= 600:
-                try:
-                    await notify_owner(context_or_app, f"📦 <b>Transfer Status</b>\nTotal messages in range: {end_id-start_id+1}\nTransferred: {transferred}\nFailed/Skipped: {skipped}\nProgress: {min(100, round(((mid-start_id+1)/(end_id-start_id+1))*100))}%")
-                except Exception:
-                    pass
-                last_report = time.monotonic()
-            await asyncio.sleep(0.15)
-        if failed_ids and active_transfers.get(target, {}).get('running', False):
-            try:
-                await notify_owner(context_or_app, f"🔄 <b>Retrying Transfer</b>\nInitial pass complete. Failed media retry ho rahi hai: {len(failed_ids)}")
-            except Exception:
-                pass
-            first_failed_count = len(failed_ids)
-            still_failed = []
-            for mid in failed_ids:
-                if not await process(mid):
-                    still_failed.append(mid)
-            retry_success = first_failed_count - len(still_failed)
-            skipped = max(0, skipped - retry_success)
-            failed_ids = still_failed
-            if still_failed:
-                increment_daily_failed(target, len(still_failed))
-        _delete_transfer_job_db(target)
-        pct = round((transferred / max(1, transferred+skipped)) * 100, 1)
-        final = (f"✅ <b>Transfer Complete</b>\nTotal Media Transferred: {transferred}\nRetry Successful: {retry_success}\nStill Failed/Skipped: {skipped}\nFinal Transfer: {pct}%")
-        try:
-            await notify_owner(context_or_app, final)
-            await bot.send_message(chat_id=target, text=final, parse_mode='HTML')
-        except TelegramError:
-            pass
-        if status_msg_id:
-            try: await bot.edit_message_text(chat_id=target, message_id=status_msg_id, text=final, parse_mode='HTML')
-            except TelegramError: pass
-    finally:
-        active_transfers.pop(target, None)
-
-
-async def on_setup_callback(update, context):
-    query = update.callback_query
-    chat, user = query.message.chat, query.from_user
-    if not await is_user_admin(context, chat.id, user.id):
-        await query.answer('Sirf admins use kar sakte hain!', show_alert=True)
-        return
-    await query.answer()
-    ensure_group(chat.id, chat.title or 'Unnamed')
-    choice = query.data
-    if choice == 'setup_existing':
-        update_group_field(chat.id, 'setup_mode', 'existing')
-        await query.edit_message_text(
-            '📂 Existing topics selected! Ab Pics topic mein /setpics, Videos topic mein /setvideos, aur Long Videos topic mein /setlongvideos bhejein.',
-            parse_mode='HTML')
-    elif choice == 'setup_create':
-        if not getattr(chat, 'is_forum', False):
-            await query.edit_message_text('⚠️ Pehle group settings mein Topics (Forum) ON karein.', parse_mode='HTML')
-            return
-        awaiting_input[(chat.id, user.id)] = {'mode':'create_topics'}
-        await query.edit_message_text(
-            '✍️ Teen topic names bhejein — har naam alag line par:\n1. Pics topic\n2. Videos topic\n3. Long Videos topic\n\nExample:\nPhotos\nClips\nLong Clips',
-            parse_mode='HTML')
-    elif choice == 'setup_skip':
-        update_group_field(chat.id, 'setup_mode', 'skip')
-        await query.edit_message_text('⏭ Topic setup skip kar diya. Media mapping set hone tak media General mein jayega.', parse_mode='HTML')
-
-
-async def cmd_setcount(update, context):
-    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if chat.type not in ('group','supergroup') or not await is_user_admin(context, chat.id, user.id):
-        return
-    if len(context.args) != 3 or not all(x.isdigit() for x in context.args):
-        await msg.reply_text(
-            'Usage: <code>/setcount PICS VIDEOS LONG_VIDEOS</code>\n'
-            'Example: <code>/setcount 5000 2000 500</code>', parse_mode='HTML')
-        return
-    pics, videos, longs = map(int, context.args)
-    ensure_group(chat.id, chat.title or 'Unnamed')
-    update_group_field(chat.id, 'stats_pics', pics)
-    update_group_field(chat.id, 'stats_videos', videos)
-    update_group_field(chat.id, 'stats_long', longs)
-    total = pics + videos + longs
-    await msg.reply_text(
-        f'✅ <b>Historical counts saved</b>\n\n'
-        f'<pre>Pics Videos Long Videos\n{pics:<6} {videos:<8} {longs}</pre>\n'
-        f'\n'
-        f'<b>Total:</b> {total}\nAage ke uploads automatically add honge.', parse_mode='HTML')
-
-
-_original_on_group_message = on_group_message
-
-async def on_group_message(update, context):
-    """Use original routing/moderation with 4-in-8 flood and scam screening."""
-    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if not msg or not user or chat.type not in ('group','supergroup'):
-        return
-    pending_setup = awaiting_input.get((chat.id, user.id))
-    if pending_setup and pending_setup.get('mode') == 'create_topics' and msg.text and await is_user_admin(context, chat.id, user.id):
-        names = [x.strip() for x in msg.text.splitlines() if x.strip()]
-        if len(names) != 3 or any(len(x) > 128 for x in names):
-            await msg.reply_text('⚠️ Teen topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.')
-            return
-        labels = [('pics_topic','pics_name'),('videos_topic','videos_name'),('long_videos_topic','long_videos_name')]
-        made = []
-        try:
-            for name, (id_col, name_col) in zip(names, labels):
-                topic = await context.bot.create_forum_topic(chat_id=chat.id, name=name)
-                update_group_field(chat.id, id_col, topic.message_thread_id)
-                update_group_field(chat.id, name_col, name)
-                made.append(f'✅ {esc(name)}')
-            update_group_field(chat.id, 'setup_mode', 'topics')
-            awaiting_input.pop((chat.id, user.id), None)
-            await safe_delete(msg)
-            await context.bot.send_message(chat.id, '✨ <b>Topics created!</b>\n' + '\n'.join(made), parse_mode='HTML')
-        except TelegramError as e:
-            await msg.reply_text(f'Topic create nahi ho paya: {esc(e)}', parse_mode='HTML')
-        return
-    if not await is_user_admin(context, chat.id, user.id):
-        body = msg.text or msg.caption or ''
-        if SCAM_REGEX.search(body):
-            await safe_delete(msg)
-            await issue_warning(update, context, chat.id, user)
-            return
-    # Skip clearly empty media before it enters routing.
-    media_obj = msg.video or (msg.photo[-1] if msg.photo else None)
-    if media_obj is not None and getattr(media_obj, 'file_size', None) == 0:
-        await safe_delete(msg)
-        return
-    grp = get_group(chat.id) or {}
-    mapped = {grp.get('pics_topic'), grp.get('videos_topic'), grp.get('long_videos_topic')}
-    if msg.reply_to_message and msg.text and msg.message_thread_id is not None and msg.message_thread_id in mapped:
-        try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}",
-                parse_mode='HTML',
-                reply_to_message_id=msg.reply_to_message.message_id,
-            )
-            await safe_delete(msg)
-            return
-        except TelegramError:
-            pass
-    await _original_on_group_message(update, context)
-
-
-async def on_edited_group_message(update, context):
-    # Edited links/scams go through the exact same moderation/router path.
-    await on_group_message(update, context)
-
-
-
-# ==================== MAIN ENTRYPOINT ====================
-async def start_bot():
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
-    app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(ChatJoinRequestHandler(on_chat_join_request))
-
-    app.add_handler(
-        MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, on_non_admin_group_command),
-        group=-1,
-    )
-
-    app.add_handler(CommandHandler("setowner", cmd_setowner))
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("dashboard", cmd_dashboard))
-    app.add_handler(CommandHandler("pin", cmd_pin))
-    app.add_handler(CommandHandler("unpin", cmd_unpin))
-    app.add_handler(CommandHandler("del", cmd_del))
-    app.add_handler(CommandHandler("warn", cmd_warn))
-    app.add_handler(CommandHandler("ban", cmd_ban))
-    app.add_handler(CommandHandler("unban", cmd_unban))
-    app.add_handler(CommandHandler("silent", cmd_silent))
-    app.add_handler(CommandHandler("groups", cmd_groups))
-    app.add_handler(CommandHandler("id", cmd_id))
-    app.add_handler(CommandHandler("lockname", cmd_lockname))
-    app.add_handler(CommandHandler("setwelcome", cmd_setwelcome))
-    app.add_handler(CommandHandler("setexit", cmd_setexit))
-
-    app.add_handler(CommandHandler("setpics", cmd_setpics))
-    app.add_handler(CommandHandler("setvideos", cmd_setvideos))
-    app.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
-
-    app.add_handler(CommandHandler("setcount", cmd_setcount))
-
-    app.add_handler(CommandHandler("setstart", cmd_setstart))
-    app.add_handler(CommandHandler("setend", cmd_setend))
-    app.add_handler(CommandHandler("transfer", cmd_transfer))
-    app.add_handler(CommandHandler("tstatus", cmd_tstatus))
-    app.add_handler(CommandHandler("stoptransfer", cmd_stoptransfer))
-
-    app.add_handler(CommandHandler("schedule", cmd_schedule))
-
-    app.add_handler(CallbackQueryHandler(on_setup_callback, pattern="^setup_"))
-    app.add_handler(CallbackQueryHandler(on_help_callback, pattern="^help:"))
-    app.add_handler(CallbackQueryHandler(on_setcount_callback, pattern="^setcnt:"))
-    app.add_handler(CallbackQueryHandler(on_joinreq_callback, pattern="^joinreq:"))
-    app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
-
-    app.add_handler(
-        MessageHandler(
-            filters.StatusUpdate.NEW_CHAT_TITLE
-            | filters.StatusUpdate.FORUM_TOPIC_EDITED
-            | filters.StatusUpdate.NEW_CHAT_MEMBERS
-            | filters.StatusUpdate.LEFT_CHAT_MEMBER,
-            on_service_events,
-        )
-    )
-
-    app.add_handler(
-        MessageHandler(
-            filters.UpdateType.MESSAGE & filters.ChatType.GROUPS & ~filters.COMMAND,
-            on_group_message,
-        )
-    )
-    app.add_handler(
-        MessageHandler(
-            filters.ChatType.GROUPS & filters.UpdateType.EDITED_MESSAGE & ~filters.COMMAND,
-            on_edited_group_message,
-        ),
-        group=1,
-    )
-    # All slash commands are removed after the command handler has replied.
-    app.add_handler(MessageHandler(filters.COMMAND, delete_command_after_reply), group=99)
-    app.add_handler(
-        MessageHandler(
-            filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE & ~filters.COMMAND & ~filters.Document.ALL,
-            on_private_message,
-        )
-    )
-
-    logger.info("Bhalu Bot is starting...")
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling(
-        drop_pending_updates=False,
-        allowed_updates=Update.ALL_TYPES,
-    )
-    await on_bot_startup(app)
-
-    bg_tasks = [
-        asyncio.create_task(scheduler_background_loop(app)),
-        asyncio.create_task(auto_stats_background_loop(app)),
-    ]
-
-    try:
-        while True:
-            await asyncio.sleep(3600)
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        pass
-    finally:
-        for t in bg_tasks:
-            t.cancel()
-        await on_bot_shutdown(app)
-        await app.updater.stop()
-        await app.stop()
-        await app.shutdown()
-
-
-def main():
-    init_db()
-    Thread(target=run_web, daemon=True).start()
-    Thread(target=auto_ping_loop, daemon=True).start()
-    asyncio.run(start_bot())
-
-
-if __name__ == "__main__":
-    try:
-        if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
-            raise RuntimeError(
-                "BOT_TOKEN is missing. Set the BOT_TOKEN environment variable in Render Environment."
-            )
-        main()
-    except Exception:
-        # Print the complete startup traceback in Render logs instead of exiting silently.
-        logger.exception("FATAL: BHALU failed during startup")
-        raise
-
-# ==================== BHALU BOT FINAL CODE END ====================
+            # Mixed types: send every item separately and route i
