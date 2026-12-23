@@ -21,6 +21,7 @@ from telegram import (
     ChatPermissions,
     InputMediaPhoto,
     InputMediaVideo,
+    InputFile,
 )
 from telegram.ext import (
     Application,
@@ -2752,17 +2753,35 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 5. AUTO-SHIFT PLAIN TEXT SENT INSIDE MANAGED MEDIA TOPICS
-    if msg.text and thread_id in managed_topics:
-        await safe_delete(msg)
+    # 5. UNIVERSAL TEXT ROUTING: every non-General forum topic -> General.
+    # This is intentionally NOT limited to Pics/Videos/Long Videos; any topic
+    # in any registered group follows the same rule. Copy first, delete only
+    # after a successful copy so a Telegram/API failure never loses the text.
+    if msg.text and thread_id not in (None, 1):
         try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}",
-                parse_mode="HTML",
-            )
+            copy_kwargs = {
+                "chat_id": chat.id,
+                "from_chat_id": chat.id,
+                "message_id": msg.message_id,
+                "message_thread_id": 1,
+            }
+            # Preserve the reply preview when Telegram accepts the original
+            # replied-to message as the reply target in General.
+            if msg.reply_to_message:
+                try:
+                    await context.bot.copy_message(
+                        **copy_kwargs,
+                        reply_to_message_id=msg.reply_to_message.message_id,
+                    )
+                except TelegramError:
+                    await context.bot.copy_message(**copy_kwargs)
+            else:
+                await context.bot.copy_message(**copy_kwargs)
+            await safe_delete(msg)
         except TelegramError as e:
-            logger.warning(f"Failed shifting text from topic to General: {e}")
+            logger.warning(
+                f"Failed shifting text from topic {thread_id} to General in {chat.id}: {e}"
+            )
 
 
 # ==================== START, STOP & RESTART RECOVERY ====================
@@ -3283,14 +3302,52 @@ def increment_daily_failed(chat_id: int, amount: int = 1):
 
 
 async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, start_id, end_id, resume_from=None, init_transferred=0, init_skipped=0, delete_source=False):
-    """Copy media; self-transfer deletes each original only after successful topic routing."""
+    """Transfer media with retry, owner-DM progress and destination pinned progress."""
     bot = context_or_app.bot
     target = grp['chat_id']
     current = resume_from if resume_from is not None else start_id
     transferred, skipped = init_transferred, init_skipped
     failed_ids = []
     retry_success = 0
-    last_report = time.monotonic()
+    total_items = max(1, end_id - start_id + 1)
+    owner_id = get_owner_id()
+    dm_status = None
+    last_progress_update = 0.0
+
+    def progress_text(done=False):
+        processed = min(total_items, max(0, (active_transfers.get(target, {}).get('current', start_id) - start_id + 1)))
+        if done:
+            processed = total_items
+        pct = min(100, round((processed / total_items) * 100))
+        bar = '█' * (pct // 10) + '░' * (10 - pct // 10)
+        remaining = max(0, total_items - processed)
+        heading = '✅ <b>Transfer Complete</b>' if done else '🚀 <b>Transfer in progress</b>'
+        return (f'{heading}\n{bar} <b>{pct}%</b>\n'
+                f'📦 Messages in range: <b>{total_items}</b>\n'
+                f'✅ Transferred: <b>{transferred}</b>\n'
+                f'⏳ Remaining: <b>{remaining}</b>\n'
+                f'⚠️ Failed/Skipped: <b>{skipped}</b>')
+
+    async def update_progress(done=False):
+        nonlocal last_progress_update
+        now_progress = time.monotonic()
+        if not done and now_progress - last_progress_update < 1.2:
+            return
+        last_progress_update = now_progress
+        text = progress_text(done)
+        if status_msg_id:
+            try:
+                await bot.edit_message_text(chat_id=target, message_id=status_msg_id,
+                                            text=text, parse_mode='HTML')
+            except TelegramError:
+                pass
+        if dm_status:
+            try:
+                await bot.edit_message_text(chat_id=owner_id, message_id=dm_status.message_id,
+                                            text=text, parse_mode='HTML')
+            except TelegramError:
+                pass
+
     async def process(mid):
         nonlocal transferred, skipped
         try:
@@ -3302,34 +3359,57 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
                 if ok:
                     transferred += 1
                     if delete_source:
-                        try:
-                            await bot.delete_message(chat_id=src_chat_id, message_id=mid)
-                        except TelegramError as delete_err:
-                            logger.warning(f"Self-transfer copied {mid}, but could not delete original: {delete_err}")
+                        try: await bot.delete_message(chat_id=src_chat_id, message_id=mid)
+                        except TelegramError as e: logger.warning('Self-transfer delete failed for %s: %s', mid, e)
                 else: return False
             elif temp.video:
                 v = temp.video
-                typ = 'long_video' if (v.duration or 0)>LONG_VIDEO_SECONDS else 'video'
+                typ = 'long_video' if (v.duration or 0) > LONG_VIDEO_SECONDS else 'video'
                 ok = await route_media_item(bot, grp, typ, v.file_unique_id, v.file_id, True, fallback_general=True)
                 if ok:
                     transferred += 1
                     if delete_source:
-                        try:
-                            await bot.delete_message(chat_id=src_chat_id, message_id=mid)
-                        except TelegramError as delete_err:
-                            logger.warning(f"Self-transfer copied {mid}, but could not delete original: {delete_err}")
+                        try: await bot.delete_message(chat_id=src_chat_id, message_id=mid)
+                        except TelegramError as e: logger.warning('Self-transfer delete failed for %s: %s', mid, e)
+                else: return False
+            elif temp.document and (temp.document.mime_type or '').lower().startswith('video/'):
+                # Telegram videos uploaded as files/documents must also be transferred.
+                doc = temp.document
+                remote = await bot.get_file(doc.file_id)
+                raw = await remote.download_as_bytearray()
+                video_input = InputFile(bytes(raw), filename=doc.file_name or 'video.mp4')
+                ok = await route_media_item(bot, grp, 'video', doc.file_unique_id, video_input, True, fallback_general=True)
+                if ok:
+                    transferred += 1
+                    if delete_source:
+                        try: await bot.delete_message(chat_id=src_chat_id, message_id=mid)
+                        except TelegramError as e: logger.warning('Self-transfer delete failed for %s: %s', mid, e)
                 else: return False
             else:
+                # Text/service messages are not media files; count them as skipped, not successful files.
                 skipped += 1
             return True
         except RetryAfter as e:
-            await asyncio.sleep(min(float(e.retry_after)+1, MAX_RETRY_AFTER))
+            await asyncio.sleep(min(float(e.retry_after) + 1, MAX_RETRY_AFTER))
             return await process(mid)
         except TelegramError as e:
-            logger.info(f'Transfer message {mid} failed: {e}')
+            logger.warning('Transfer message %s failed: %s', mid, e)
             return False
+
     try:
-        for mid in range(current, end_id+1):
+        if owner_id:
+            try:
+                dm_status = await bot.send_message(chat_id=owner_id, text=progress_text(), parse_mode='HTML')
+            except TelegramError as e:
+                logger.warning('Could not create DM transfer progress: %s', e)
+        if status_msg_id:
+            try:
+                await bot.pin_chat_message(chat_id=target, message_id=status_msg_id, disable_notification=True)
+            except TelegramError as e:
+                logger.warning('Could not pin transfer progress in %s: %s', target, e)
+        await update_progress()
+
+        for mid in range(current, end_id + 1):
             if not active_transfers.get(target, {}).get('running', False):
                 break
             active_transfers[target]['current'] = mid
@@ -3339,40 +3419,40 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
                 skipped += 1
             active_transfers[target]['transferred'] = transferred
             active_transfers[target]['skipped'] = skipped
-            _save_transfer_job_db(target, src_chat_id, start_id, end_id, mid+1, transferred, skipped, status_msg_id, 1, 1 if delete_source else 0)
-            if time.monotonic()-last_report >= 600:
-                try:
-                    await notify_owner(context_or_app, f"📦 <b>Transfer Status</b>\nTotal messages in range: {end_id-start_id+1}\nTransferred: {transferred}\nFailed/Skipped: {skipped}\nProgress: {min(100, round(((mid-start_id+1)/(end_id-start_id+1))*100))}%")
-                except Exception:
-                    pass
-                last_report = time.monotonic()
+            _save_transfer_job_db(target, src_chat_id, start_id, end_id, mid + 1, transferred, skipped,
+                                  status_msg_id, 1, 1 if delete_source else 0)
+            await update_progress()
             await asyncio.sleep(0.15)
+
         if failed_ids and active_transfers.get(target, {}).get('running', False):
-            try:
-                await notify_owner(context_or_app, f"🔄 <b>Retrying Transfer</b>\nInitial pass complete. Failed media retry ho rahi hai: {len(failed_ids)}")
-            except Exception:
-                pass
-            first_failed_count = len(failed_ids)
             still_failed = []
             for mid in failed_ids:
                 if not await process(mid):
                     still_failed.append(mid)
-            retry_success = first_failed_count - len(still_failed)
+                else:
+                    retry_success += 1
+                    if mid not in []:  # retry success is reflected in transferred by process()
+                        pass
+                active_transfers[target]['transferred'] = transferred
+                active_transfers[target]['skipped'] = skipped
+                await update_progress()
             skipped = max(0, skipped - retry_success)
-            failed_ids = still_failed
             if still_failed:
                 increment_daily_failed(target, len(still_failed))
+
+        stopped = not active_transfers.get(target, {}).get('running', False)
         _delete_transfer_job_db(target)
-        pct = round((transferred / max(1, transferred+skipped)) * 100, 1)
-        final = (f"✅ <b>Transfer Complete</b>\nTotal Media Transferred: {transferred}\nRetry Successful: {retry_success}\nStill Failed/Skipped: {skipped}\nFinal Transfer: {pct}%")
+        if not stopped:
+            active_transfers.setdefault(target, {})['current'] = end_id
+        active_transfers.setdefault(target, {})['transferred'] = transferred
+        active_transfers[target]['skipped'] = skipped
+        await update_progress(done=not stopped)
+    except Exception as e:
+        logger.exception('Transfer worker crashed for %s: %s', target, e)
         try:
-            await notify_owner(context_or_app, final)
-            await bot.send_message(chat_id=target, text=final, parse_mode='HTML')
-        except TelegramError:
+            await notify_owner(context_or_app, f'⚠️ Transfer error in {esc(str(target))}: {esc(str(e))}')
+        except Exception:
             pass
-        if status_msg_id:
-            try: await bot.edit_message_text(chat_id=target, message_id=status_msg_id, text=final, parse_mode='HTML')
-            except TelegramError: pass
     finally:
         active_transfers.pop(target, None)
 
