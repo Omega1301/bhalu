@@ -787,6 +787,7 @@ HELP_SECTIONS = {
         "• <code>/setpics</code> — Pics topic set karne ke liye (topic ke andar)\n"
         "• <code>/setvideos</code> — Videos topic set karne ke liye\n"
         "• <code>/setlongvideos</code> — Long Videos (&gt;20 min) topic set karne ke liye\n"
+        "• <code>/setlinks</code> — Links topic set karne ke liye (optional)\n"
         "• <code>/lockname Naya Naam</code> — Group ya topic ka naam update &amp; lock karne ke liye\n"
         "• <code>/id</code> — Chat aur Topic ID dekhne ke liye"
     ),
@@ -1239,6 +1240,10 @@ async def cmd_setvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_setlongvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await set_topic_handler(update, context, "long_videos_topic", "long_videos_name", "Long Videos")
+
+
+async def cmd_setlinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "links_topic", "links_name", "Links")
 
 
 async def cmd_lockname(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3858,19 +3863,67 @@ async def on_group_message(update, context):
         await safe_delete(msg)
         return
     grp = get_group(chat.id) or {}
-    mapped = {grp.get('pics_topic'), grp.get('videos_topic'), grp.get('long_videos_topic')}
-    if msg.reply_to_message and msg.text and msg.message_thread_id is not None and msg.message_thread_id in mapped:
+    current_thread = msg.message_thread_id
+
+    # Admin-posted links go to the optional Links topic when it has been set.
+    # Non-admin links are deliberately left to the existing link-protection
+    # system below, so this correction never bypasses moderation.
+    if msg.text and extract_all_links(msg, msg.text):
+        sender_is_admin = await is_user_admin(context, chat.id, user.id)
+        links_topic = grp.get('links_topic')
+        if sender_is_admin and links_topic and current_thread != links_topic:
+            try:
+                await context.bot.copy_message(
+                    chat_id=chat.id,
+                    from_chat_id=chat.id,
+                    message_id=msg.message_id,
+                    message_thread_id=links_topic,
+                )
+                await safe_delete(msg)
+                return
+            except TelegramError as e:
+                logger.warning(
+                    f"Failed moving link message from topic {current_thread} to Links "
+                    f"in {chat.id}: {e}"
+                )
+
+    # Any text reply/comment sent inside a non-General topic belongs in General.
+    # Copy the replied-to message there first to retain a visible reply preview;
+    # if Telegram cannot copy that context (for example, it was already deleted),
+    # the comment is still safely moved to General without the preview.
+    if msg.reply_to_message and msg.text and current_thread not in (None, 1):
         try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}",
-                parse_mode='HTML',
-                reply_to_message_id=msg.reply_to_message.message_id,
-            )
+            general_reply_id = None
+            try:
+                copied_context = await context.bot.copy_message(
+                    chat_id=chat.id,
+                    from_chat_id=chat.id,
+                    message_id=msg.reply_to_message.message_id,
+                    message_thread_id=1,
+                )
+                general_reply_id = getattr(copied_context, 'message_id', None)
+            except TelegramError as context_error:
+                logger.info(
+                    f"Could not copy reply context to General in {chat.id}: {context_error}"
+                )
+
+            send_kwargs = {
+                'chat_id': chat.id,
+                'message_thread_id': 1,
+                'text': f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}",
+                'parse_mode': 'HTML',
+            }
+            if general_reply_id:
+                send_kwargs['reply_to_message_id'] = general_reply_id
+            await context.bot.send_message(**send_kwargs)
             await safe_delete(msg)
             return
-        except TelegramError:
-            pass
+        except TelegramError as e:
+            logger.warning(
+                f"Failed moving reply from topic {current_thread} to General "
+                f"in {chat.id}: {e}"
+            )
+
     await _original_on_group_message(update, context)
 
 
@@ -4004,6 +4057,7 @@ async def start_bot():
     app.add_handler(CommandHandler("setpics", cmd_setpics))
     app.add_handler(CommandHandler("setvideos", cmd_setvideos))
     app.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
+    app.add_handler(CommandHandler("setlinks", cmd_setlinks))
 
     app.add_handler(CommandHandler("setcount", cmd_setcount))
 
