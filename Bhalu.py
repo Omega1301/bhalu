@@ -434,7 +434,7 @@ def extract_urls(text: str):
 def extract_all_links(msg, text_content: str) -> list[str]:
     """Detect plain URLs, Telegram deep links, @handles and hidden clickable entities."""
     found = extract_urls(text_content)
-    entities = (msg.entities or []) + (msg.caption_entities or [])
+    entities = list(msg.entities or ()) + list(msg.caption_entities or ())
     for entity in entities:
         entity_type = getattr(entity, "type", "")
         if entity_type == "text_link" and getattr(entity, "url", None):
@@ -2814,7 +2814,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Legacy moderation is superseded by the latest wrapper's unified strike system.
     if False and not sender_is_admin:
         # 1a. Har tarah ka Link block -> Delete + DM only the link to Group Owner + Per-user warning (3rd strike = BAN)
-        entities = (msg.entities or []) + (msg.caption_entities or [])
+        entities = list(msg.entities or ()) + list(msg.caption_entities or ())
         has_entity_link = any(e.type in ("url", "text_link") for e in entities)
         if all_links or has_entity_link or has_external_group_or_bot_link(text_content):
             await safe_delete(msg)
