@@ -152,6 +152,7 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield_requests ( user_id INTEGER PRIMARY KEY, requested_at TEXT NOT NULL ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS shield_chat_links ( token TEXT PRIMARY KEY, protected_user_id INTEGER NOT NULL, created_at TEXT NOT NULL ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS shield_chat_sessions ( session_id INTEGER PRIMARY KEY AUTOINCREMENT, protected_user_id INTEGER NOT NULL, peer_user_id INTEGER NOT NULL, peer_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, UNIQUE(protected_user_id, peer_user_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS shield_chat_audit ( audit_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, owner_message_id INTEGER NOT NULL, created_at TEXT NOT NULL ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS groups ( chat_id INTEGER PRIMARY KEY, title TEXT, locked_title TEXT, setup_mode TEXT DEFAULT 'pending', added_by TEXT, joined_at TEXT, pics_topic INTEGER, videos_topic INTEGER, long_videos_topic INTEGER, links_topic INTEGER, captions_topic INTEGER, pics_name TEXT DEFAULT 'Pics', videos_name TEXT DEFAULT 'Videos', long_videos_name TEXT DEFAULT 'Long Videos', links_name TEXT DEFAULT 'Links', captions_name TEXT DEFAULT 'Captions', stats_pics INTEGER DEFAULT 0, stats_videos INTEGER DEFAULT 0, stats_long INTEGER DEFAULT 0, stats_links INTEGER DEFAULT 0, stats_captions INTEGER DEFAULT 0 ) """)
 
@@ -1231,14 +1232,167 @@ async def relay_shield_chat_message(update: Update, context: ContextTypes.DEFAUL
                      f"Conversation with: <b>{esc(session['peer_name'] or 'Guest')}</b>",
                 parse_mode="HTML",
             )
-            await context.bot.copy_message(
+            audit_copy = await context.bot.copy_message(
                 chat_id=owner_id,
                 from_chat_id=msg.chat_id,
                 message_id=msg.message_id,
             )
+            with db_ctx() as conn:
+                conn.execute(
+                    "INSERT INTO shield_chat_audit(session_id,owner_message_id,created_at) VALUES(?,?,?)",
+                    (int(session["session_id"]), int(audit_copy.message_id), datetime.now(timezone.utc).isoformat()),
+                )
         except TelegramError as e:
             logger.warning("Shield chat owner audit copy failed: %s", e)
     return True
+
+
+
+# ==================== PRIVATE DM REDESIGN ====================
+def _ui_btn(label, callback):
+    return InlineKeyboardButton(label, callback_data=callback)
+
+
+async def show_main_menu(update, context, edit=False):
+    uid = update.effective_user.id
+    rows = [[_ui_btn("💬 CHAT BOX", "ui:chat")]]
+    if is_owner(uid):
+        rows.append([_ui_btn("⚙️ CONTROL CENTRE", "ui:control")])
+    markup = InlineKeyboardMarkup(rows)
+    body = "🐻 <b>BHALU</b>\\nChoose an option:"
+    if edit and update.callback_query:
+        await update.callback_query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
+    else:
+        await context.bot.send_message(chat_id=update.effective_chat.id, text=body, parse_mode="HTML", reply_markup=markup)
+
+
+async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query
+    uid=q.from_user.id
+    parts=(q.data or "").split(":")
+    action=parts[1] if len(parts)>1 else ""
+    owner_actions={"control","groups","shield","shieldmonitor","shieldview","scheduler","media","stats","settings","backup","groupinfo"}
+    if action in owner_actions and not is_owner(uid):
+        await q.answer("Sirf owner ke liye.", show_alert=True)
+        return
+    await q.answer()
+    back_chat=InlineKeyboardMarkup([[_ui_btn("⬅️ Chat Box","ui:chat")]])
+    back_control=InlineKeyboardMarkup([[_ui_btn("⬅️ Control Centre","ui:control")]])
+    if action=="home":
+        await show_main_menu(update,context,edit=True); return
+    if action=="chat":
+        kb=InlineKeyboardMarkup([
+            [_ui_btn("📥 Incoming Messages","ui:incoming")],
+            [_ui_btn("💬 Active Chats","ui:active")],
+            [_ui_btn("📨 Chat Requests","ui:requests")],
+            [_ui_btn("✉️ Start New Chat","ui:newchat")],
+            [_ui_btn("⬅️ Main Menu","ui:home")]])
+        await q.edit_message_text("💬 <b>BHALU CHAT BOX</b>\\nSelect an option:",parse_mode="HTML",reply_markup=kb); return
+    if action=="control":
+        kb=InlineKeyboardMarkup([
+            [_ui_btn("👥 Group Management","ui:groups"),_ui_btn("🛡 Profile Shield","ui:shield")],
+            [_ui_btn("⏱ Scheduler","ui:scheduler"),_ui_btn("🗂 Media Management","ui:media")],
+            [_ui_btn("📊 Statistics","ui:stats"),_ui_btn("🔐 Settings & Protection","ui:settings")],
+            [_ui_btn("💾 Backup & Restore","ui:backup")],
+            [_ui_btn("⬅️ Main Menu","ui:home")]])
+        await q.edit_message_text("⚙️ <b>BHALU CONTROL CENTRE</b>\\nOwner-only dashboard.",parse_mode="HTML",reply_markup=kb); return
+    if action=="incoming":
+        if is_owner(uid):
+            with db_ctx() as conn:
+                rows=conn.execute("SELECT user_id,MAX(created_at) AS last_at FROM private_chat_map GROUP BY user_id ORDER BY last_at DESC LIMIT 25").fetchall()
+            kb=[[_ui_btn("👤 Member "+str(r["user_id"]),"ui:member:"+str(r["user_id"]))] for r in rows]
+            kb.append([_ui_btn("⬅️ Chat Box","ui:chat")])
+            await q.edit_message_text("📥 <b>Incoming / recent member chats</b>",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            await q.edit_message_text("📥 Incoming replies isi DM mein milenge. Kisi message par Telegram ka native Reply use karein.",reply_markup=back_chat)
+        return
+    if action=="active":
+        if is_owner(uid):
+            with db_ctx() as conn:
+                normal=conn.execute("SELECT user_id,MAX(created_at) AS last_at FROM private_chat_map GROUP BY user_id ORDER BY last_at DESC LIMIT 30").fetchall()
+                shields=conn.execute("SELECT session_id,status FROM shield_chat_sessions WHERE status='active' ORDER BY session_id DESC LIMIT 30").fetchall()
+            kb=[[_ui_btn("👤 Member "+str(r["user_id"]),"ui:member:"+str(r["user_id"]))] for r in normal]
+            kb += [[_ui_btn("🛡 Shield session #"+str(r["session_id"]),"ui:shieldview:"+str(r["session_id"]))] for r in shields]
+            kb.append([_ui_btn("⬅️ Chat Box","ui:chat")])
+            await q.edit_message_text("💬 <b>Active Chats</b>\\nHar member/session ki alag entry hai.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            await q.edit_message_text("💬 Aapki owner conversation isi DM mein rahegi. Replies ke liye native Telegram Reply use karein. Shield chats alag session mein chalti hain.",reply_markup=back_chat)
+        return
+    if action=="requests":
+        with db_ctx() as conn:
+            if is_owner(uid):
+                rows=conn.execute("SELECT session_id,protected_user_id FROM shield_chat_sessions WHERE status='pending' ORDER BY session_id DESC LIMIT 25").fetchall()
+            else:
+                rows=conn.execute("SELECT session_id,protected_user_id FROM shield_chat_sessions WHERE protected_user_id=? AND status='pending' ORDER BY session_id DESC LIMIT 20",(uid,)).fetchall()
+        kb=[]
+        for r in rows:
+            sid=int(r["session_id"])
+            kb.append([_ui_btn("🛡 Request #"+str(sid),"ui:request:"+str(sid))])
+        kb.append([_ui_btn("⬅️ Chat Box","ui:chat")])
+        await q.edit_message_text("📨 <b>Chat Requests</b>"+("\\nNo pending requests." if not rows else ""),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
+    if action=="request":
+        if len(parts)!=3 or not parts[2].isdigit(): return
+        sid=int(parts[2])
+        with db_ctx() as conn:
+            row=conn.execute("SELECT * FROM shield_chat_sessions WHERE session_id=? AND protected_user_id=? AND status='pending'",(sid,uid)).fetchone()
+        if not row:
+            await q.answer("Request not found.",show_alert=True); return
+        kb=InlineKeyboardMarkup([[_ui_btn("✅ Allow","shieldchat:accept:"+str(sid)),_ui_btn("❌ Decline","shieldchat:decline:"+str(sid))],[_ui_btn("⬅️ Requests","ui:requests")]])
+        await q.edit_message_text("🛡 Anonymous chat request #"+str(sid),reply_markup=kb); return
+    if action=="newchat":
+        await q.edit_message_text("✉️ <b>Start New Chat</b>\\nNormal private message bhejne ke liye isi DM mein message type karein. Protected member se anonymous chat ke liye unke alias par tap karein.",parse_mode="HTML",reply_markup=back_chat); return
+    if action=="member":
+        if not is_owner(uid) or len(parts)!=3 or not parts[2].isdigit(): return
+        await q.edit_message_text("👤 <b>Member conversation</b>\\nMember ID: <code>"+parts[2]+"</code>\\nUs member ke copied message par native Reply karke jawab dein. Har member ki mapping alag hai.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Active Chats","ui:active")]])); return
+    if action=="shield":
+        kb=InlineKeyboardMarkup([[_ui_btn("📥 Pending Requests","profile:inbox"),_ui_btn("👥 Protected Users","profile:users")],[_ui_btn("🔎 Shield Monitor","ui:shieldmonitor")],[_ui_btn("⬅️ Control Centre","ui:control")]])
+        await q.edit_message_text("🛡 <b>PROFILE SHIELD</b>",parse_mode="HTML",reply_markup=kb); return
+    if action=="shieldmonitor":
+        with db_ctx() as conn:
+            rows=conn.execute("SELECT session_id,status,protected_user_id FROM shield_chat_sessions ORDER BY session_id DESC LIMIT 30").fetchall()
+        kb=[[_ui_btn("Session #"+str(r["session_id"])+" · "+r["status"],"ui:shieldview:"+str(r["session_id"]))] for r in rows]
+        kb.append([_ui_btn("⬅️ Profile Shield","ui:shield")])
+        await q.edit_message_text("🔐 <b>SHIELD MONITOR · OWNER ONLY</b>\\nProtected conversations, each in a separate session.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
+    if action=="shieldview":
+        if len(parts)!=3 or not parts[2].isdigit(): return
+        sid=int(parts[2])
+        with db_ctx() as conn:
+            row=conn.execute("SELECT * FROM shield_chat_sessions WHERE session_id=?",(sid,)).fetchone()
+            logs=conn.execute("SELECT owner_message_id FROM shield_chat_audit WHERE session_id=? ORDER BY audit_id DESC LIMIT 20",(sid,)).fetchall()
+        if not row:
+            await q.answer("Session not found.",show_alert=True); return
+        await q.edit_message_text("🔐 <b>Shield session #"+str(sid)+"</b>\\nProtected ID: <code>"+str(row["protected_user_id"])+"</code>\\nPeer: "+esc(row["peer_name"] or "Guest")+"\\nStatus: "+esc(row["status"])+"\\nAudit copies: "+str(len(logs)),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Shield Monitor","ui:shieldmonitor")]]))
+        for log in reversed(logs):
+            try: await context.bot.copy_message(chat_id=uid,from_chat_id=uid,message_id=int(log["owner_message_id"]))
+            except TelegramError: pass
+        return
+    if action=="groups":
+        with db_ctx() as conn: rows=conn.execute("SELECT chat_id,title,is_active FROM groups ORDER BY title LIMIT 40").fetchall()
+        kb=[[_ui_btn(("🟢 " if r["is_active"] else "⚪ ")+(r["title"] or str(r["chat_id"]))[:38],"ui:groupinfo:"+str(r["chat_id"]))] for r in rows]
+        kb.append([_ui_btn("⬅️ Control Centre","ui:control")])
+        await q.edit_message_text("👥 <b>GROUP MANAGEMENT</b>\\nSelect group:",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
+    if action=="groupinfo":
+        if len(parts)!=3 or not parts[2].lstrip("-").isdigit(): return
+        with db_ctx() as conn: r=conn.execute("SELECT * FROM groups WHERE chat_id=?",(int(parts[2]),)).fetchone()
+        if not r: await q.answer("Group not found.",show_alert=True); return
+        body=f"👥 <b>{esc(r['title'])}</b>\\nStatus: {'Active' if r['is_active'] else 'Inactive'}\\nPics: {r['pics_topic'] or 'Not set'}\\nVideos: {r['videos_topic'] or 'Not set'}\\nLong Videos: {r['long_videos_topic'] or 'Not set'}\\nStickers: {r['sticker_topic'] or 'Not set'}"
+        await q.edit_message_text(body,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Groups","ui:groups")]])); return
+    if action=="scheduler":
+        await q.edit_message_text("⏱ <b>SCHEDULER</b>\\nExisting scheduler and delivery engine unchanged. Media queue setup and target selection continue through the existing workflow. Routine DM controls will be converted to buttons where the current flow supports it.",parse_mode="HTML",reply_markup=back_control); return
+    if action=="media":
+        await q.edit_message_text("🗂 <b>MEDIA MANAGEMENT</b>\\nExisting categories: Pics, Videos, Long Videos, Stickers and General. Sorting logic untouched. Group/topic mapping Group Management mein dekhein.",parse_mode="HTML",reply_markup=back_control); return
+    if action=="stats":
+        with db_ctx() as conn:
+            groups=conn.execute("SELECT COUNT(*) n FROM groups WHERE is_active=1").fetchone()["n"]
+            channels=conn.execute("SELECT COUNT(*) n FROM channels WHERE is_active=1").fetchone()["n"]
+            protected=conn.execute("SELECT COUNT(*) n FROM profile_shield WHERE status='approved'").fetchone()["n"]
+            sessions=conn.execute("SELECT COUNT(*) n FROM shield_chat_sessions WHERE status='active'").fetchone()["n"]
+            media=conn.execute("SELECT COUNT(*) n FROM media_items").fetchone()["n"]
+        await q.edit_message_text(f"📊 <b>STATISTICS</b>\\nActive groups: {groups}\\nActive channels: {channels}\\nProtected members: {protected}\\nActive Shield chats: {sessions}\\nTracked media: {media}",parse_mode="HTML",reply_markup=back_control); return
+    if action=="settings":
+        await q.edit_message_text("🔐 <b>SETTINGS & PROTECTION</b>\\nExisting moderation, link protection, flood controls, warnings, welcome/exit and rules remain unchanged. Group-specific configuration is available under Group Management.",parse_mode="HTML",reply_markup=back_control); return
+    if action=="backup":
+        await q.edit_message_text("💾 <b>BACKUP & RESTORE</b>\\nAutomatic backup continues unchanged. Existing owner-only manual backup/restore workflow remains available.",parse_mode="HTML",reply_markup=back_control); return
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1292,21 +1446,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     conn.execute("UPDATE shield_chat_sessions SET status='failed' WHERE session_id=?", (session_id,))
                 await update.message.reply_text("⚠️ Protected member ko request nahi bhej paya. Unhe pehle Bhalu DM start karna hoga.")
             return
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🛡 Request Profile Shield", callback_data="profile:request")],
-            [InlineKeyboardButton("👤 Set / Change Alias", callback_data="profile:alias")],
-            [InlineKeyboardButton("🖼 Upload Profile Picture", callback_data="profile:photo")],
-            [InlineKeyboardButton("⚙️ Owner Shield Panel", callback_data="profile:panel")],
-        ])
-        await update.message.reply_text(
-            "🐻 <b>Bhalu Bot Active!</b>\n\n"
-            "Mujhe kisi bhi Forum Group me Admin bana kar add karo aur wahan <code>/start</code> chalao.\n"
-            "Aap yahan DM kar sakte hain; aapka message Bhalu ke owner tak privately pahunchega. Owner ke reply ka jawab yahin milega.\n"
-            "🛡 Profile Shield ke liye neeche buttons use karein.\n"
-            "Group Admins DM me <code>/schedule</code> bhejkar apne groups ke liye media schedule kar sakte hain.",
-            reply_markup=keyboard,
-            parse_mode="HTML",
-        )
+        await show_main_menu(update, context, edit=False)
         return
 
     if not await is_user_admin(context, chat.id, user.id):
@@ -4712,6 +4852,7 @@ async def start_bot():
     app.add_handler(CallbackQueryHandler(on_joinreq_callback, pattern="^joinreq:"))
     app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
     app.add_handler(CallbackQueryHandler(on_profile_callback, pattern="^profile:"))
+    app.add_handler(CallbackQueryHandler(on_dm_ui_callback, pattern="^ui:"))
     app.add_handler(CallbackQueryHandler(on_shield_chat_callback, pattern="^shieldchat:"))
 
     app.add_handler(
