@@ -213,6 +213,8 @@ EXTERNAL_TG_REGEX = re.compile(
 )
 
 # Runtime trackers
+sorting_failure_reasons = {}  # (chat_id, item_type, unique_key) -> last routing failure
+sorting_failure_notified = {} # (chat_id, message_id) -> notification timestamp
 user_timestamps = {}      # (chat_id, user_id) -> [timestamps]
 user_last_texts = {}      # (chat_id, user_id) -> (last_text, repeat_count)
 active_transfers = {}     # chat_id -> {...}
@@ -394,6 +396,39 @@ async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str):
         await context.bot.send_message(chat_id=owner_id, text=text, parse_mode="HTML")
     except TelegramError as e:
         logger.warning(f"Owner notification failed: {e}")
+
+
+async def notify_sorting_failure(context, chat_id: int, group_title: str, topic_name: str,
+                                 media_type: str, message_id: int, reason: str):
+    """DM the configured Bhalu owner once per failed source message."""
+    owner_id = get_owner_id()
+    if not owner_id:
+        logger.warning("Sorting failure DM skipped: /setowner has not been configured.")
+        return
+    now = time.time()
+    # Expire old keys so this in-memory guard stays bounded.
+    for key, sent_at in list(sorting_failure_notified.items()):
+        if now - sent_at > 3600:
+            sorting_failure_notified.pop(key, None)
+    key = (chat_id, message_id)
+    if key in sorting_failure_notified:
+        return
+    sorting_failure_notified[key] = now
+    report = (
+        "⚠️ <b>BHALU SORTING FAILED</b>\n\n"
+        f"👥 <b>Group:</b> {html.escape(group_title or str(chat_id))}\n"
+        f"🧭 <b>Topic:</b> {html.escape(topic_name or 'General')}\n"
+        f"📦 <b>Type:</b> {html.escape(media_type)}\n"
+        f"🆔 <b>Message ID:</b> <code>{message_id}</code>\n"
+        f"❌ <b>Reason:</b> {html.escape(str(reason)[:700])}\n\n"
+        "Original message group mein safe rakha gaya hai."
+    )
+    try:
+        await context.bot.send_message(chat_id=owner_id, text=report, parse_mode="HTML",
+                                       disable_web_page_preview=True)
+    except TelegramError as e:
+        sorting_failure_notified.pop(key, None)
+        logger.warning("Sorting failure DM could not be delivered: %s", e)
 
 
 async def notify_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode: str = "HTML"):
@@ -2020,6 +2055,7 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
         stat_col = "stats_videos"
 
     if not target_topic and not fallback_general:
+        sorting_failure_reasons[(chat_id, item_type, unique_key)] = "Destination topic is not configured."
         return False
 
     with db_ctx() as conn:
@@ -2062,8 +2098,9 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
             )
         if not replaced_existing and stat_col:
             increment_stat(chat_id, stat_col)
-    except TelegramError as e:
-        logger.warning(f"Failed sending {item_type} in {chat_id}: {e}")
+    except Exception as e:
+        sorting_failure_reasons[(chat_id, item_type, unique_key)] = f"{type(e).__name__}: {e}"
+        logger.exception("Failed sending %s in group %s", item_type, chat_id)
         try:
             increment_daily_failed(chat_id, 1)
         except Exception:
@@ -4005,6 +4042,10 @@ async def on_group_message(update, context):
         )
         if ok:
             await safe_delete(msg)
+        else:
+            reason = sorting_failure_reasons.pop((chat.id, "sticker", sticker.file_unique_id), "Sticker could not be reposted.")
+            await notify_sorting_failure(context, chat.id, chat.title, grp.get("sticker_name") or "Stickers",
+                                         "Sticker", msg.message_id, reason)
         return
 
     # Photos/videos are cleanly reposted by Bhalu. Forwarded media always loses
@@ -4022,6 +4063,10 @@ async def on_group_message(update, context):
         )
         if ok:
             await safe_delete(msg)
+        else:
+            reason = sorting_failure_reasons.pop((chat.id, "photo", photo.file_unique_id), "Photo could not be reposted.")
+            await notify_sorting_failure(context, chat.id, chat.title, grp.get("pics_name") or "Pics",
+                                         "Photo", msg.message_id, reason)
         return
     if msg.video:
         video = msg.video
@@ -4035,7 +4080,29 @@ async def on_group_message(update, context):
         )
         if ok:
             await safe_delete(msg)
+        else:
+            topic_name = (grp.get("long_videos_name") or "Long Videos") if item_type == "long_video" else (grp.get("videos_name") or "Videos")
+            reason = sorting_failure_reasons.pop((chat.id, item_type, video.file_unique_id), "Video could not be reposted.")
+            await notify_sorting_failure(context, chat.id, chat.title, topic_name,
+                                         "Long video" if item_type == "long_video" else "Video",
+                                         msg.message_id, reason)
         return
+
+    # Unsupported content types are not allowed in the group. Keep the source
+    # message and report the failed routing attempt privately to the owner.
+    unsupported = (
+        ("Document", msg.document), ("Animation/GIF", msg.animation),
+        ("Audio", msg.audio), ("Voice", msg.voice),
+        ("Video note", msg.video_note), ("Contact", msg.contact),
+        ("Location", msg.location), ("Venue", msg.venue),
+        ("Poll", msg.poll), ("Dice", msg.dice),
+    )
+    for unsupported_name, unsupported_value in unsupported:
+        if unsupported_value:
+            await notify_sorting_failure(context, chat.id, chat.title, "General",
+                                         unsupported_name, msg.message_id,
+                                         f"{unsupported_name} format is not supported by Bhalu sorting.")
+            return
 
     # Plain text from any non-General topic is reposted to General.
     # General is the default thread, so omit message_thread_id entirely.
@@ -4050,8 +4117,10 @@ async def on_group_message(update, context):
             )
             await safe_delete(msg)
             return
-        except TelegramError as e:
-            logger.warning("Failed moving text from topic %s to General in %s: %s", current_thread, chat.id, e)
+        except Exception as e:
+            logger.exception("Failed moving text from topic %s to General in %s", current_thread, chat.id)
+            await notify_sorting_failure(context, chat.id, chat.title, "General", "Text",
+                                         msg.message_id, f"{type(e).__name__}: {e}")
             return
 
     await _original_on_group_message(update, context)
