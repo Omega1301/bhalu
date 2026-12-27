@@ -3997,13 +3997,13 @@ async def on_group_message(update, context):
     # where an admin/owner or member originally posted them.
     if msg.sticker:
         sticker = msg.sticker
+        # Delete the source immediately; user explicitly accepts loss if repost fails.
+        await safe_delete(msg)
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="sticker",
             unique_key=sticker.file_unique_id, file_id=sticker.file_id,
             sender_is_admin=sender_is_admin, fallback_general=True,
         )
-        if ok:
-            await safe_delete(msg)
         return
 
     # Photos/videos are cleanly reposted by Bhalu. Forwarded media always loses
@@ -4012,6 +4012,8 @@ async def on_group_message(update, context):
     clean_caption = None if is_forwarded else (msg.caption or None)
     if msg.photo:
         photo = msg.photo[-1]
+        # Source is removed before attempting the repost.
+        await safe_delete(msg)
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="photo",
             unique_key=photo.file_unique_id, file_id=photo.file_id,
@@ -4024,19 +4026,21 @@ async def on_group_message(update, context):
     if msg.video:
         video = msg.video
         item_type = "long_video" if (video.duration or 0) > LONG_VIDEO_SECONDS else "video"
+        # Source is removed before attempting the repost.
+        await safe_delete(msg)
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type=item_type,
             unique_key=video.file_unique_id, file_id=video.file_id,
             sender_is_admin=sender_is_admin, fallback_general=True,
             caption=clean_caption,
         )
-        if ok:
-            await safe_delete(msg)
         return
 
     # Every plain text message in any non-General topic moves to General,
     # not just replies. Copy first, then delete original only on success.
     if msg.text and current_thread not in (None, 1):
+        # Delete first, then move the text to General. Failed copies are intentionally lost.
+        await safe_delete(msg)
         try:
             kwargs = {
                 "chat_id": chat.id, "from_chat_id": chat.id,
@@ -4056,7 +4060,6 @@ async def on_group_message(update, context):
             if copied_reply_id:
                 kwargs["reply_to_message_id"] = copied_reply_id
             await context.bot.copy_message(**kwargs)
-            await safe_delete(msg)
             return
         except TelegramError as e:
             logger.warning("Failed moving text from topic %s to General in %s: %s", current_thread, chat.id, e)
