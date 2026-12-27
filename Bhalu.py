@@ -1477,13 +1477,22 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👤 <b>Admin:</b> {adder_info}",
         )
 
+    # Seed the owner's supplied topic IDs only when no mapping exists. Never overwrite a saved hard-lock.
+    seeded = {"videos_topic": 2, "pics_topic": 48, "sticker_topic": 9481, "long_videos_topic": 59}
+    grp = get_group(chat.id) or {}
+    for col, topic_id in seeded.items():
+        if not grp.get(col):
+            update_group_field(chat.id, col, topic_id)
     keyboard = [
-        [InlineKeyboardButton("Use Existing", callback_data="setup_existing")],
-        [InlineKeyboardButton("Create Topic", callback_data="setup_create")],
-        [InlineKeyboardButton("⏭ Skip", callback_data="setup_skip")],
+        [InlineKeyboardButton("🔎 Verify Existing", callback_data="setup_verify")],
+        [InlineKeyboardButton("➕ Create New", callback_data="setup_create")],
+        [InlineKeyboardButton("🚫 No Topics", callback_data="setup_skip")],
     ]
     await update.message.reply_text(
-        "🐻 <b>Bhalu Setup</b>\n\nTopics ka kaise setup karna hai? Neeche se select karein:",
+        "🐻 <b>Bhalu Topic Manager</b>\n\n"
+        "🔎 Verify Existing: saved topic IDs test karke Hard Lock karein.\n"
+        "➕ Create New: Bhalu 4 topics khud banayega.\n"
+        "🚫 No Topics: sorting band, saara content General mein rahega.",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
     )
@@ -1641,15 +1650,47 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_group(chat.id, chat.title or "Unnamed")
     choice = query.data
 
-    if choice == "setup_existing":
-        update_group_field(chat.id, "setup_mode", "existing")
+    if choice == "setup_verify":
+        grp = get_group(chat.id) or {}
+        topic_map = [
+            ("Pics", "pics_topic", 48),
+            ("Videos", "videos_topic", 2),
+            ("Long Videos", "long_videos_topic", 59),
+            ("Stickers", "sticker_topic", 9481),
+        ]
+        checked = []
+        failures = []
+        for label, column, default_id in topic_map:
+            topic_id = int(grp.get(column) or default_id)
+            try:
+                test_msg = await context.bot.send_message(
+                    chat_id=chat.id, message_thread_id=topic_id,
+                    text=f"🔎 Bhalu verification: <b>{label}</b> topic (ID <code>{topic_id}</code>)",
+                    parse_mode="HTML",
+                )
+                checked.append((label, column, topic_id))
+                try:
+                    await test_msg.delete()
+                except TelegramError:
+                    pass
+            except TelegramError as e:
+                failures.append(f"❌ {label} (ID {topic_id}): {esc(e)}")
+        if failures:
+            update_group_field(chat.id, "setup_mode", "pending")
+            await query.edit_message_text(
+                "⚠️ <b>Verification incomplete</b>\n" + "\n".join(failures) +
+                "\n\nIDs verify hone ke baad hi Hard Lock hoga.",
+                parse_mode="HTML",
+            )
+            return
+        for label, column, topic_id in checked:
+            update_group_field(chat.id, column, topic_id)
+        update_group_field(chat.id, "setup_mode", "verify_pending")
         await query.edit_message_text(
-            "📂 <b>Use Existing Topics Selected!</b>\n\n"
-            "Ab apne har topic ke andar jaakar ye commands bhejein:\n"
-            "• <code>/setpics</code> — Pics topic me\n"
-            "• <code>/setvideos</code> — Videos topic me\n"
-            "• <code>/setlongvideos</code> — Long Videos (&gt;20m) topic me\n"
-            "• <code>/setstickers</code> — Stickers topic me",
+            "✅ <b>Chaaron existing topics verified!</b>\n\n" +
+            "\n".join(f"• {label}: <code>{topic_id}</code>" for label, _, topic_id in checked) +
+            "\n\nMapping lock karne ke liye button dabao.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 Hard Lock", callback_data="setup_hardlock")]]),
             parse_mode="HTML",
         )
 
@@ -1666,6 +1707,7 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ("pics_topic", "pics_name", "Pics"),
             ("videos_topic", "videos_name", "Videos"),
             ("long_videos_topic", "long_videos_name", "Long Videos"),
+            ("sticker_topic", "sticker_name", "Stickers"),
         ]
 
         created_list = []
@@ -1687,8 +1729,24 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif choice == "setup_skip":
         update_group_field(chat.id, "setup_mode", "skip")
         await query.edit_message_text(
-            "⏭ <b>Topics Setup Skipped!</b>\n"
-            "Moderation, custom warnings, aur group name lock active hain.",
+            "🚫 <b>No Topics mode active!</b>\n"
+            "Media sorting aur topic routing band hain. Saara content General mein rahega.\n"
+            "Bhalu ki moderation, Shield, DM aur baaki features active rahenge.",
+            parse_mode="HTML",
+        )
+
+    elif choice == "setup_hardlock":
+        grp = get_group(chat.id) or {}
+        required = ("pics_topic", "videos_topic", "long_videos_topic", "sticker_topic")
+        if any(not grp.get(col) for col in required):
+            await query.answer("Topic mapping incomplete hai.", show_alert=True)
+            return
+        update_group_field(chat.id, "setup_mode", "topics")
+        await query.edit_message_text(
+            "🔒 <b>HARD LOCK COMPLETE</b>\n\n"
+            "Pics: <code>48</code>\nVideos: <code>2</code>\n"
+            "Long Videos: <code>59</code>\nStickers: <code>9481</code>\n\n"
+            "Sorting enabled. Saved mapping normal restart/update par overwrite nahi hogi.",
             parse_mode="HTML",
         )
 
@@ -4516,6 +4574,8 @@ async def on_group_message(update, context):
             await msg.reply_text(f"Topic create nahi ho paya: {esc(e)}", parse_mode="HTML")
         return
 
+    grp_state = get_group(chat.id) or {}
+    no_topics_mode = (grp_state.get("setup_mode") == "skip")
     sender_is_admin = await is_user_admin(context, chat.id, user.id)
     body = msg.text or msg.caption or ""
     links = extract_all_links(msg, body)
@@ -4535,6 +4595,10 @@ async def on_group_message(update, context):
     if not sender_is_admin and SCAM_REGEX.search(body):
         await safe_delete(msg)
         await issue_warning(update, context, chat.id, user)
+        return
+
+    # No Topics means no media reposting/topic routing; leave media in General.
+    if no_topics_mode and (msg.photo or msg.video or msg.sticker or msg.document or msg.animation or msg.audio or msg.voice or msg.video_note):
         return
 
     # Repeated identical text and flood violations share the same 3-strike counter.
@@ -4694,7 +4758,7 @@ async def on_group_message(update, context):
     # Plain text from any non-General topic is reposted to General.
     # General is the default thread, so omit message_thread_id entirely.
     # Keep the source if sending fails; delete it only after successful repost.
-    if msg.text and current_thread not in (None, 1):
+    if msg.text and not no_topics_mode and current_thread not in (None, 1):
         try:
             await context.bot.send_message(
                 chat_id=chat.id,
