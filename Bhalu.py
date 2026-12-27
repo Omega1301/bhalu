@@ -146,6 +146,8 @@ def init_db():
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS bot_config ( key TEXT PRIMARY KEY, value TEXT ) """)
 
+        cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_map ( owner_message_id INTEGER, user_message_id INTEGER, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, created_at TEXT, UNIQUE(owner_message_id), UNIQUE(user_message_id) ) """)
+
         cur.execute(""" CREATE TABLE IF NOT EXISTS groups ( chat_id INTEGER PRIMARY KEY, title TEXT, locked_title TEXT, setup_mode TEXT DEFAULT 'pending', added_by TEXT, joined_at TEXT, pics_topic INTEGER, videos_topic INTEGER, long_videos_topic INTEGER, links_topic INTEGER, captions_topic INTEGER, pics_name TEXT DEFAULT 'Pics', videos_name TEXT DEFAULT 'Videos', long_videos_name TEXT DEFAULT 'Long Videos', links_name TEXT DEFAULT 'Links', captions_name TEXT DEFAULT 'Captions', stats_pics INTEGER DEFAULT 0, stats_videos INTEGER DEFAULT 0, stats_long INTEGER DEFAULT 0, stats_links INTEGER DEFAULT 0, stats_captions INTEGER DEFAULT 0 ) """)
 
         _add_column_if_missing(cur, "groups", "is_active INTEGER DEFAULT 1")
@@ -1138,6 +1140,32 @@ async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_bhalu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Let the configured owner post plain text as Bhalu in the current group/topic."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or chat.type not in ("group", "supergroup"):
+        return
+    if not is_owner(user.id):
+        return
+
+    body = msg.text.partition(" ")[2].strip() if msg.text else ""
+    if not body:
+        await msg.reply_text("Usage: <code>/bhalu Your message</code>", parse_mode="HTML")
+        return
+
+    try:
+        kwargs = {"chat_id": chat.id, "text": body}
+        if msg.message_thread_id:
+            kwargs["message_thread_id"] = msg.message_thread_id
+        await context.bot.send_message(**kwargs)
+        await safe_delete(msg)
+    except TelegramError as e:
+        logger.warning("Owner /bhalu send failed in %s: %s", chat.id, e)
+        await msg.reply_text("⚠️ Bhalu message send nahi kar paya. Bot permissions check karein.")
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -1146,6 +1174,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "🐻 <b>Bhalu Bot Active!</b>\n\n"
             "Mujhe kisi bhi Forum Group me Admin bana kar add karo aur wahan <code>/start</code> chalao.\n"
+            "Aap yahan DM kar sakte hain; aapka message Bhalu ke owner tak privately pahunchega. Owner ke reply ka jawab yahin milega.\n"
             "Group Admins DM me <code>/schedule</code> bhejkar apne groups ke liye media schedule kar sakte hain.\n"
             "Saari commands ke liye <code>/help</code> bhejein.",
             parse_mode="HTML",
@@ -2710,7 +2739,91 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not msg or not user or user.is_bot:
         return
 
+    owner_id = get_owner_id()
+
+    # Owner replies to a message copied from a user: deliver the reply back via Bhalu.
+    if is_owner(user.id) and msg.reply_to_message and owner_id:
+        with db_ctx() as conn:
+            mapping = conn.execute(
+                "SELECT user_id, user_chat_id FROM private_chat_map WHERE owner_message_id = ?",
+                (msg.reply_to_message.message_id,),
+            ).fetchone()
+        if mapping:
+            try:
+                copied = await context.bot.copy_message(
+                    chat_id=int(mapping["user_chat_id"]),
+                    from_chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                )
+                with db_ctx() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                        (msg.message_id, copied.message_id, int(mapping["user_id"]),
+                         int(mapping["user_chat_id"]), datetime.now(timezone.utc).isoformat()),
+                    )
+            except TelegramError as e:
+                logger.warning("Private owner reply delivery failed: %s", e)
+                await msg.reply_text("⚠️ User ko reply deliver nahi ho paya.")
+            return
+
+    # A user replies to a message previously delivered by Bhalu: relay it to owner.
+    if not is_owner(user.id) and msg.reply_to_message and owner_id:
+        with db_ctx() as conn:
+            mapping = conn.execute(
+                "SELECT user_id, user_chat_id FROM private_chat_map WHERE user_message_id = ?",
+                (msg.reply_to_message.message_id,),
+            ).fetchone()
+        if mapping and int(mapping["user_id"]) == user.id:
+            try:
+                copied = await context.bot.copy_message(
+                    chat_id=owner_id,
+                    from_chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                )
+                with db_ctx() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                        (copied.message_id, msg.message_id, user.id, msg.chat_id,
+                         datetime.now(timezone.utc).isoformat()),
+                    )
+            except TelegramError as e:
+                logger.warning("Private user reply relay failed: %s", e)
+                await msg.reply_text("⚠️ Aapka reply owner tak nahi pahunch paya. Dobara try karein.")
+            return
+
     eligible_groups = await get_admin_groups_for_user(context.bot, user.id)
+
+    # Non-admin users use Bhalu as a private relay to the configured owner.
+    # copy_message removes the sender's forward attribution and keeps their account private.
+    if not eligible_groups and not is_owner(user.id):
+        if not owner_id:
+            await msg.reply_text("⚠️ Bhalu ka owner abhi configure nahi hua hai.")
+            return
+        try:
+            sender = (
+                f"👤 <b>New private message</b>\n"
+                f"Name: {esc(user.full_name)}\n"
+                f"Username: @{esc(user.username or 'none')}\n"
+                f"User ID: <code>{user.id}</code>"
+            )
+            await context.bot.send_message(chat_id=owner_id, text=sender, parse_mode="HTML")
+            copied = await context.bot.copy_message(
+                chat_id=owner_id,
+                from_chat_id=msg.chat_id,
+                message_id=msg.message_id,
+            )
+            with db_ctx() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                    (copied.message_id, msg.message_id, user.id, msg.chat_id,
+                     datetime.now(timezone.utc).isoformat()),
+                )
+        except TelegramError as e:
+            logger.warning("Private user message relay failed for %s: %s", user.id, e)
+            await msg.reply_text("⚠️ Message owner tak nahi pahunch paya. Thodi der baad try karein.")
+        return
+
+    # Existing admin/owner DM scheduler and link-repost workflow remains unchanged.
     if not eligible_groups:
         return
 
@@ -2724,8 +2837,6 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
-    # A link sent to BHALU in DM is reposted by BHALU to the selected groups.
-    # This is the approved path for sharing links; normal group members cannot post them.
     if msg.text and extract_all_links(msg, msg.text):
         delivered = 0
         for target_id in selected:
@@ -2750,34 +2861,23 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if msg.photo:
         photo = msg.photo[-1]
         batch_id, count = _enqueue_dm_item(
-            user_id=user.id,
-            selected_ids=selected,
-            media_type="photo",
-            file_id=photo.file_id,
-            file_unique_id=photo.file_unique_id,
-            caption=msg.caption or "",
-            source_message_id=msg.message_id,
+            user_id=user.id, selected_ids=selected, media_type="photo",
+            file_id=photo.file_id, file_unique_id=photo.file_unique_id,
+            caption=msg.caption or "", source_message_id=msg.message_id,
         )
     elif msg.video:
         video = msg.video
         is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
         mtype = "long_video" if is_long else "video"
         batch_id, count = _enqueue_dm_item(
-            user_id=user.id,
-            selected_ids=selected,
-            media_type=mtype,
-            file_id=video.file_id,
-            file_unique_id=video.file_unique_id,
-            caption=msg.caption or "",
-            source_message_id=msg.message_id,
+            user_id=user.id, selected_ids=selected, media_type=mtype,
+            file_id=video.file_id, file_unique_id=video.file_unique_id,
+            caption=msg.caption or "", source_message_id=msg.message_id,
         )
     elif msg.text:
         batch_id, count = _enqueue_dm_item(
-            user_id=user.id,
-            selected_ids=selected,
-            media_type="text",
-            text_content=msg.text,
-            source_message_id=msg.message_id,
+            user_id=user.id, selected_ids=selected, media_type="text",
+            text_content=msg.text, source_message_id=msg.message_id,
         )
     else:
         return
@@ -4237,6 +4337,7 @@ async def start_bot():
     )
 
     app.add_handler(CommandHandler("setowner", cmd_setowner))
+    app.add_handler(CommandHandler("bhalu", cmd_bhalu))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("dashboard", cmd_dashboard))
@@ -4315,7 +4416,7 @@ async def start_bot():
     app.add_handler(MessageHandler(filters.COMMAND, delete_command_after_reply), group=99)
     app.add_handler(
         MessageHandler(
-            filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE & ~filters.COMMAND & ~filters.Document.ALL,
+            filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE & ~filters.COMMAND,
             on_private_message,
         )
     )
