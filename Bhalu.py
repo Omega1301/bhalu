@@ -1374,7 +1374,9 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         member_id=int(parts[2])
         with db_ctx() as conn:
             thread=conn.execute("SELECT display_name FROM private_chat_threads WHERE user_id=?",(member_id,)).fetchone()
-            history=conn.execute("SELECT owner_message_id FROM private_chat_map WHERE user_id=? ORDER BY created_at ASC LIMIT 30",(member_id,)).fetchall()
+            history=conn.execute("SELECT owner_message_id FROM private_chat_messages WHERE user_id=? ORDER BY created_at DESC LIMIT 20",(member_id,)).fetchall()
+            if not history:
+                history=conn.execute("SELECT owner_message_id FROM private_chat_map WHERE user_id=? ORDER BY created_at DESC LIMIT 20",(member_id,)).fetchall()
         if not thread and not history:
             await q.answer("Is person ki chat history nahi mili.",show_alert=True); return
         name=(thread["display_name"] if thread else "") or ("Member "+str(member_id))
@@ -1382,7 +1384,7 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("💬 <b>"+esc(name)+"</b>\\nID: <code>"+str(member_id)+"</code>\\n🟢 Selected chat. Ab yahin normally type karo. Slash se shuru hone wala text bhi isi person ko message jayega.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Personal Chat","ui:chat")],[_ui_btn("⚙️ Control Centre","ui:control")]]))
         try:
             await context.bot.send_message(chat_id=uid,text="📜 <b>Recent conversation history · "+esc(name)+"</b>",parse_mode="HTML")
-            for item in history[-20:]:
+            for item in reversed(history):
                 try:
                     await context.bot.copy_message(chat_id=uid,from_chat_id=uid,message_id=int(item["owner_message_id"]))
                 except TelegramError:
@@ -3355,6 +3357,9 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 "SELECT user_id, user_chat_id FROM private_chat_messages WHERE owner_message_id = ? AND direction='incoming'",
                 (msg.reply_to_message.message_id,),
             ).fetchone()
+        if not mapping:
+            with db_ctx() as conn:
+                mapping = conn.execute("SELECT user_id,user_chat_id FROM private_chat_map WHERE owner_message_id=?",(msg.reply_to_message.message_id,)).fetchone()
         if mapping:
             try:
                 copied = await context.bot.copy_message(
@@ -3384,6 +3389,9 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 "SELECT user_id, user_chat_id FROM private_chat_messages WHERE user_message_id = ? AND user_chat_id = ? AND direction='outgoing'",
                 (msg.reply_to_message.message_id, msg.chat_id),
             ).fetchone()
+        if not mapping:
+            with db_ctx() as conn:
+                mapping = conn.execute("SELECT user_id,user_chat_id FROM private_chat_map WHERE user_message_id=?",(msg.reply_to_message.message_id,)).fetchone()
         if mapping and int(mapping["user_id"]) == user.id:
             try:
                 copied = await context.bot.copy_message(
@@ -3401,6 +3409,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                         "INSERT INTO private_chat_messages(owner_message_id,user_message_id,user_id,user_chat_id,direction,created_at) VALUES(?,?,?,?,?,?)",
                         (copied.message_id, msg.message_id, user.id, msg.chat_id, "incoming", now),
                     )
+                record_private_thread(user.id, msg.chat_id, user.full_name, user.username, unread_delta=1)
             except TelegramError as e:
                 logger.warning("Private user reply relay failed: %s", e)
                 await msg.reply_text("⚠️ Aapka reply owner tak nahi pahunch paya. Dobara try karein.")
