@@ -196,11 +196,20 @@ def init_db():
 
 # ==================== HELPER FUNCTIONS ====================
 URL_REGEX = re.compile(
-    r"(?i)(?:https?://|www\.)[^\s<>]+|(?:t\.me|telegram\.me|telegram\.dog|wa\.me|chat\.whatsapp\.com|instagram\.com|youtu\.be|youtube\.com|bit\.ly|tinyurl\.com)/[^\s<>]+|\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:[a-z]{2,})(?:/[^\s<>]*)?"
+    r"(?ix)"
+    r"(?:\\b(?:https?://|tg://|ton://|www\\.)[^\\s<>()]+)"
+    r"|(?:\\b(?:t\\.me|telegram\\.me|telegram\\.dog|telegra\\.ph|wa\\.me|"
+    r"chat\\.whatsapp\\.com|whatsapp\\.com|instagram\\.com|instagr\\.am|"
+    r"facebook\\.com|fb\\.com|youtube\\.com|youtu\\.be|twitter\\.com|"
+    r"x\\.com|discord\\.gg|discord\\.com|bit\\.ly|tinyurl\\.com|"
+    r"linktr\\.ee)/[^\\s<>()]+)"
+    r"|(?:\\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}"
+    r"(?:/[^\\s<>()]*)?)"
+    r"|(?<![\\w.])@[a-zA-Z0-9_]{5,}"
 )
 EXTERNAL_TG_REGEX = re.compile(
-    r"(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog)/[^\s]+|@[a-zA-Z0-9_]{3,}bot\b",
-    re.IGNORECASE,
+    r"(?i)(?:\\b(?:t\\.me|telegram\\.me|telegram\\.dog)/[^\\s<>()]+|"
+    r"@[a-zA-Z0-9_]{5,})"
 )
 
 # Runtime trackers
@@ -354,12 +363,19 @@ async def get_admin_groups_for_user(bot, user_id: int) -> list[dict]:
 
 async def safe_delete(message):
     if not message:
-        return
+        return False
     try:
         await message.delete()
-    except TelegramError:
-        pass
-
+        return True
+    except TelegramError as e:
+        chat_id = getattr(getattr(message, "chat", None), "id", "unknown")
+        message_id = getattr(message, "message_id", "unknown")
+        logger.error(
+            "MESSAGE DELETE FAILED | chat_id=%s | message_id=%s | error=%s. "
+            "Check that Bhalu is an admin with Delete Messages permission.",
+            chat_id, message_id, e,
+        )
+        return False
 
 async def auto_delete_later(bot, chat_id: int, message_id: int, delay: int = 900):
     """Message ko 15 minute (900 sec) baad group se delete karta hai."""
@@ -416,26 +432,18 @@ def extract_urls(text: str):
 
 
 def extract_all_links(msg, text_content: str) -> list[str]:
-    """Message ke text, caption, aur hidden entities se saare links nikalta hai."""
-    found = []
-    # Regex se plain text URLs
-    found.extend(extract_urls(text_content))
-    # Entities se hidden/clickable URLs
+    """Detect plain URLs, Telegram deep links, @handles and hidden clickable entities."""
+    found = extract_urls(text_content)
     entities = (msg.entities or []) + (msg.caption_entities or [])
-    for e in entities:
-        if e.type == "text_link" and e.url:
-            found.append(e.url)
-        elif e.type == "url" and text_content:
-            src_text = msg.text if (msg.entities and e in msg.entities) else (msg.caption or text_content)
-            if src_text:
-                found.append(src_text[e.offset : e.offset + e.length])
-    # Duplicates hatao, order maintain rakho
-    unique = []
-    for link in found:
-        if link and link not in unique:
-            unique.append(link)
-    return unique
-
+    for entity in entities:
+        entity_type = getattr(entity, "type", "")
+        if entity_type == "text_link" and getattr(entity, "url", None):
+            found.append(entity.url)
+        elif entity_type in {"url", "mention", "text_mention"}:
+            # Entity presence itself is authoritative. Telegram offsets are UTF-16,
+            # so Python slicing can extract the wrong text after emoji characters.
+            found.append(getattr(entity, "url", None) or f"[{entity_type}]")
+    return list(dict.fromkeys(link for link in found if link))
 
 def has_external_group_or_bot_link(text: str) -> bool:
     if not text:
