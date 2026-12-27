@@ -3903,6 +3903,8 @@ async def on_group_message(update, context):
     if operations_stopped():
         return
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    # Bhalu's own messages are the only link-whitelisted messages.
+    # All human senders are moderated, including group admins and the owner.
     if not msg or not user or chat.type not in ("group", "supergroup") or user.id == context.bot.id:
         return
 
