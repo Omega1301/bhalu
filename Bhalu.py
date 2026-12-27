@@ -3,6 +3,7 @@ import re
 import html
 import time
 import random
+import secrets
 import shutil
 import sqlite3
 import logging
@@ -149,6 +150,8 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_map ( owner_message_id INTEGER, user_message_id INTEGER, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, created_at TEXT, UNIQUE(owner_message_id), UNIQUE(user_message_id) ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield ( user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', alias TEXT DEFAULT '', photo_file_id TEXT DEFAULT '', requested_at TEXT, approved_at TEXT ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield_requests ( user_id INTEGER PRIMARY KEY, requested_at TEXT NOT NULL ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS shield_chat_links ( token TEXT PRIMARY KEY, protected_user_id INTEGER NOT NULL, created_at TEXT NOT NULL ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS shield_chat_sessions ( session_id INTEGER PRIMARY KEY AUTOINCREMENT, protected_user_id INTEGER NOT NULL, peer_user_id INTEGER NOT NULL, peer_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, UNIQUE(protected_user_id, peer_user_id) ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS groups ( chat_id INTEGER PRIMARY KEY, title TEXT, locked_title TEXT, setup_mode TEXT DEFAULT 'pending', added_by TEXT, joined_at TEXT, pics_topic INTEGER, videos_topic INTEGER, long_videos_topic INTEGER, links_topic INTEGER, captions_topic INTEGER, pics_name TEXT DEFAULT 'Pics', videos_name TEXT DEFAULT 'Videos', long_videos_name TEXT DEFAULT 'Long Videos', links_name TEXT DEFAULT 'Links', captions_name TEXT DEFAULT 'Captions', stats_pics INTEGER DEFAULT 0, stats_videos INTEGER DEFAULT 0, stats_long INTEGER DEFAULT 0, stats_links INTEGER DEFAULT 0, stats_captions INTEGER DEFAULT 0 ) """)
 
@@ -1168,11 +1171,127 @@ async def cmd_bhalu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("⚠️ Bhalu message send nahi kar paya. Bot permissions check karein.")
 
 
+
+def get_or_create_shield_chat_token(user_id: int) -> str:
+    with db_ctx() as conn:
+        row = conn.execute(
+            "SELECT token FROM shield_chat_links WHERE protected_user_id=? ORDER BY created_at DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if row:
+            return row["token"]
+        token = secrets.token_hex(10)
+        conn.execute(
+            "INSERT INTO shield_chat_links(token,protected_user_id,created_at) VALUES(?,?,?)",
+            (token, user_id, datetime.now(timezone.utc).isoformat()),
+        )
+        return token
+
+
+async def relay_shield_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user:
+        return False
+    with db_ctx() as conn:
+        session = conn.execute(
+            "SELECT * FROM shield_chat_sessions WHERE status='active' "
+            "AND (protected_user_id=? OR peer_user_id=?) ORDER BY session_id DESC LIMIT 1",
+            (user.id, user.id),
+        ).fetchone()
+    if not session:
+        return False
+    protected_id = int(session["protected_user_id"])
+    peer_id = int(session["peer_user_id"])
+    recipient_id = peer_id if user.id == protected_id else protected_id
+    alias = "Protected member"
+    with db_ctx() as conn:
+        shield = conn.execute("SELECT alias FROM profile_shield WHERE user_id=?", (protected_id,)).fetchone()
+    if shield and shield["alias"]:
+        alias = shield["alias"]
+    side = f"{alias} (protected member)" if user.id == protected_id else "Guest"
+    try:
+        await context.bot.copy_message(
+            chat_id=recipient_id,
+            from_chat_id=msg.chat_id,
+            message_id=msg.message_id,
+        )
+    except TelegramError as e:
+        logger.warning("Shield chat delivery failed: %s", e)
+        await msg.reply_text("⚠️ Message deliver nahi hua. Bhalu ko DM mein start karke dobara try karein.")
+        return True
+
+    owner_id = get_owner_id()
+    if owner_id:
+        try:
+            await context.bot.send_message(
+                chat_id=owner_id,
+                text=f"🛡 <b>Profile Shield chat</b> | {esc(alias)}\n"
+                     f"From: <b>{esc(side)}</b>\n"
+                     f"Conversation with: <b>{esc(session['peer_name'] or 'Guest')}</b>",
+                parse_mode="HTML",
+            )
+            await context.bot.copy_message(
+                chat_id=owner_id,
+                from_chat_id=msg.chat_id,
+                message_id=msg.message_id,
+            )
+        except TelegramError as e:
+            logger.warning("Shield chat owner audit copy failed: %s", e)
+    return True
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
 
     if chat.type == "private":
+        if context.args and context.args[0].startswith("shieldchat_"):
+            token = context.args[0][11:]
+            with db_ctx() as conn:
+                link = conn.execute("SELECT protected_user_id FROM shield_chat_links WHERE token=?", (token,)).fetchone()
+                if not link:
+                    await update.message.reply_text("⚠️ Ye Profile Shield chat link valid nahi hai.")
+                    return
+                protected_id = int(link["protected_user_id"])
+                if protected_id == user.id:
+                    await update.message.reply_text("Ye aapka apna Profile Shield link hai.")
+                    return
+                existing = conn.execute(
+                    "SELECT session_id,status FROM shield_chat_sessions WHERE protected_user_id=? AND peer_user_id=?",
+                    (protected_id, user.id),
+                ).fetchone()
+                if existing and existing["status"] == "active":
+                    await update.message.reply_text("✅ Aapki anonymous chat pehle se active hai. Yahin message bhejein.")
+                    return
+                if existing:
+                    session_id = int(existing["session_id"])
+                    conn.execute(
+                        "UPDATE shield_chat_sessions SET status='pending',peer_name=?,created_at=? WHERE session_id=?",
+                        (user.full_name or "Guest", datetime.now(timezone.utc).isoformat(), session_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO shield_chat_sessions(protected_user_id,peer_user_id,peer_name,status,created_at) VALUES(?,?,?,'pending',?)",
+                        (protected_id, user.id, user.full_name or "Guest", datetime.now(timezone.utc).isoformat()),
+                    )
+                    session_id = cur.lastrowid
+            try:
+                await context.bot.send_message(
+                    chat_id=protected_id,
+                    text=f"🛡 <b>Anonymous chat request</b>\n{esc(user.full_name or 'A group member')} aapse Bhalu ke through baat karna chahte hain. Aapki identity unhe nahi dikhegi. Owner ko dono taraf ke messages ki copies milengi.\n\nChat allow karni hai?",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("✅ Allow", callback_data=f"shieldchat:accept:{session_id}"),
+                        InlineKeyboardButton("❌ Decline", callback_data=f"shieldchat:decline:{session_id}"),
+                    ]]),
+                )
+                await update.message.reply_text("📨 Request protected member ko bhej di. Unki approval ke baad anonymous chat start hogi.")
+            except TelegramError:
+                with db_ctx() as conn:
+                    conn.execute("UPDATE shield_chat_sessions SET status='failed' WHERE session_id=?", (session_id,))
+                await update.message.reply_text("⚠️ Protected member ko request nahi bhej paya. Unhe pehle Bhalu DM start karna hoga.")
+            return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🛡 Request Profile Shield", callback_data="profile:request")],
             [InlineKeyboardButton("👤 Set / Change Alias", callback_data="profile:alias")],
@@ -1222,6 +1341,44 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+
+
+
+async def on_shield_chat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    user = q.from_user
+    parts = (q.data or "").split(":")
+    if len(parts) != 3 or parts[1] not in ("accept", "decline"):
+        await q.answer()
+        return
+    try:
+        session_id = int(parts[2])
+    except ValueError:
+        await q.answer("Invalid request.", show_alert=True)
+        return
+    with db_ctx() as conn:
+        row = conn.execute("SELECT * FROM shield_chat_sessions WHERE session_id=?", (session_id,)).fetchone()
+        if not row or int(row["protected_user_id"]) != user.id or row["status"] != "pending":
+            await q.answer("Ye request ab active nahi hai.", show_alert=True)
+            return
+        status = "active" if parts[1] == "accept" else "declined"
+        conn.execute("UPDATE shield_chat_sessions SET status=? WHERE session_id=?", (status, session_id))
+    await q.answer("Chat allowed." if status == "active" else "Request declined.")
+    if status == "active":
+        await q.edit_message_text("✅ Anonymous chat active. Aap yahin Bhalu ko message bhejein. Owner ko dono taraf ke messages ki copies milengi.")
+        try:
+            await context.bot.send_message(
+                chat_id=int(row["peer_user_id"]),
+                text="✅ Protected member ne request accept kar li. Ab yahin Bhalu ko message bhejkar anonymously baat karein.",
+            )
+        except TelegramError:
+            pass
+    else:
+        await q.edit_message_text("❌ Anonymous chat request decline kar di.")
+        try:
+            await context.bot.send_message(chat_id=int(row["peer_user_id"]), text="ℹ️ Protected member ne abhi chat request accept nahi ki.")
+        except TelegramError:
+            pass
 
 
 async def on_profile_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2850,6 +3007,10 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not msg or not user or user.is_bot:
         return
 
+    # Active Profile Shield anonymous conversations are relayed in both directions.
+    if await relay_shield_chat_message(update, context):
+        return
+
     # Profile Shield setup: alias and avatar are supplied privately by the member.
     with db_ctx() as conn:
         shield_row = conn.execute("SELECT * FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
@@ -4299,7 +4460,13 @@ async def on_group_message(update, context):
     display_name = user.full_name or user.first_name or "User"
     if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
         display_name = shield_row["alias"]
-    sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
+    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
+        token = get_or_create_shield_chat_token(user.id)
+        bot_username = context.bot.username or ""
+        sender_link = (f'<a href="https://t.me/{bot_username}?start=shieldchat_{token}">'
+                       f'{esc(display_name)}</a>') if bot_username else esc(display_name)
+    else:
+        sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
     clean_caption = f"{sender_link}: {esc(source_caption)}" if source_caption else f"{sender_link}: Photo"
     if len(clean_caption) > 950:
         clean_caption = clean_caption[:947] + "..."
@@ -4545,6 +4712,7 @@ async def start_bot():
     app.add_handler(CallbackQueryHandler(on_joinreq_callback, pattern="^joinreq:"))
     app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
     app.add_handler(CallbackQueryHandler(on_profile_callback, pattern="^profile:"))
+    app.add_handler(CallbackQueryHandler(on_shield_chat_callback, pattern="^shieldchat:"))
 
     app.add_handler(
         MessageHandler(
