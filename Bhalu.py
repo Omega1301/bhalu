@@ -197,18 +197,18 @@ def init_db():
 # ==================== HELPER FUNCTIONS ====================
 URL_REGEX = re.compile(
     r"(?ix)"
-    r"(?:\\b(?:https?://|tg://|ton://|www\\.)[^\\s<>()]+)"
-    r"|(?:\\b(?:t\\.me|telegram\\.me|telegram\\.dog|telegra\\.ph|wa\\.me|"
-    r"chat\\.whatsapp\\.com|whatsapp\\.com|instagram\\.com|instagr\\.am|"
-    r"facebook\\.com|fb\\.com|youtube\\.com|youtu\\.be|twitter\\.com|"
-    r"x\\.com|discord\\.gg|discord\\.com|bit\\.ly|tinyurl\\.com|"
-    r"linktr\\.ee)/[^\\s<>()]+)"
-    r"|(?:\\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}"
-    r"(?:/[^\\s<>()]*)?)"
-    r"|(?<![\\w.])@[a-zA-Z0-9_]{5,}"
+    r"(?:\b(?:https?://|tg://|ton://|www\.)[^\s<>()]+)"
+    r"|(?:\b(?:t\.me|telegram\.me|telegram\.dog|telegra\.ph|wa\.me|"
+    r"chat\.whatsapp\.com|whatsapp\.com|instagram\.com|instagr\.am|"
+    r"facebook\.com|fb\.com|youtube\.com|youtu\.be|twitter\.com|"
+    r"x\.com|discord\.gg|discord\.com|bit\.ly|tinyurl\.com|"
+    r"linktr\.ee)/[^\s<>()]+)"
+    r"|(?:\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}"
+    r"(?:/[^\s<>()]*)?)"
+    r"|(?<![\w.])@[a-zA-Z0-9_]{5,}"
 )
 EXTERNAL_TG_REGEX = re.compile(
-    r"(?i)(?:\\b(?:t\\.me|telegram\\.me|telegram\\.dog)/[^\\s<>()]+|"
+    r"(?i)(?:\b(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>()]+|"
     r"@[a-zA-Z0-9_]{5,})"
 )
 
