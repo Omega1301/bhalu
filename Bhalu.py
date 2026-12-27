@@ -163,6 +163,7 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS media_items ( id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, item_type TEXT, unique_key TEXT, topic_id INTEGER, posted_msg_id INTEGER, is_admin INTEGER DEFAULT 0, UNIQUE(chat_id, item_type, unique_key) ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS command_warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS transfer_state ( user_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER ) """)
 
@@ -193,8 +194,7 @@ def init_db():
 
 # ==================== HELPER FUNCTIONS ====================
 URL_REGEX = re.compile(
-    r"(https?://[^\s]+|www\.[^\s]+|t\.me/[^\s]+|telegram\.me/[^\s]+|telegram\.dog/[^\s]+|\b[a-zA-Z0-9-]+\.(com|in|net|org|co|me|ly|gg|xyz|io|info|biz|tv|app|site|link|club|top|online)\b[^\s]*)",
-    re.IGNORECASE,
+    r"(?i)(?:https?://|www\.)[^\s<>]+|(?:t\.me|telegram\.me|telegram\.dog|wa\.me|chat\.whatsapp\.com|instagram\.com|youtu\.be|youtube\.com|bit\.ly|tinyurl\.com)/[^\s<>]+|\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:[a-z]{2,})(?:/[^\s<>]*)?"
 )
 EXTERNAL_TG_REGEX = re.compile(
     r"(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog)/[^\s]+|@[a-zA-Z0-9_]{3,}bot\b",
@@ -794,8 +794,8 @@ HELP_SECTIONS = {
     "moderation": (
         "🛡️ <b>Moderation &amp; Rules</b>\n\n"
         "• Non-admin members aur non-admin bots agar koi <code>/</code> command bhejenge toh delete hogi aur warning milegi.\n"
-        "• Link, scam aur flood violations par 3 strikes; teesri strike par ban.\n"
-        "• Non-admin slash command delete hogi aur sirf warning milegi; ban nahi.\n"
+        "• Links sabke liye blocked hain, admins ke liye bhi. Link/scam/repeat spam/flood ki combined 3 strikes par ban.\n"
+        "• Non-admin slash command delete hogi; 3 unauthorized commands par 24-hour mute (global strikes se alag).\n"
         "• Bot accounts ban honge; bot join requests pending rahengi."
     ),
     "sorting": (
@@ -1985,7 +1985,7 @@ async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== CORE ROUTING & ADMIN PRIORITY DEDUP (NO CAPTIONS, 3 TOPICS ONLY) ====================
-async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, file_id: str, sender_is_admin: bool, fallback_general: bool = False, ) -> bool:
+async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, file_id: str, sender_is_admin: bool, fallback_general: bool = False, caption: str = None, ) -> bool:
     if operations_stopped():
         return False
     chat_id = grp["chat_id"]
@@ -2026,6 +2026,8 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
     try:
         if operations_stopped():
             return False
+        if caption:
+            send_kwargs["caption"] = caption
         if item_type == "photo":
             sent = await bot.send_photo(photo=file_id, **send_kwargs)
         else:
@@ -2663,6 +2665,26 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
+    # A link sent to BHALU in DM is reposted by BHALU to the selected groups.
+    # This is the approved path for sharing links; normal group members cannot post them.
+    if msg.text and extract_all_links(msg, msg.text):
+        delivered = 0
+        for target_id in selected:
+            try:
+                await context.bot.copy_message(
+                    chat_id=target_id,
+                    from_chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                )
+                delivered += 1
+            except TelegramError as e:
+                logger.warning("DM link repost failed for destination %s: %s", target_id, e)
+        await msg.reply_text(
+            f"🔗 Link BHALU ke through {delivered}/{len(selected)} selected group(s) mein share ho gaya."
+            if delivered else "⚠️ Link kisi selected group mein share nahi ho paya. Bot permissions check karein."
+        )
+        return
+
     batch_id = 0
     count = 0
 
@@ -2767,8 +2789,8 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
             return
 
-    # 1. ANTI-SPAM, LINKS & REPEATED MESSAGE CHECK (NON-ADMINS & NON-ADMIN BOTS)
-    if not sender_is_admin:
+    # Legacy moderation is superseded by the latest wrapper's unified strike system.
+    if False and not sender_is_admin:
         # 1a. Har tarah ka Link block -> Delete + DM only the link to Group Owner + Per-user warning (3rd strike = BAN)
         entities = (msg.entities or []) + (msg.caption_entities or [])
         has_entity_link = any(e.type in ("url", "text_link") for e in entities)
@@ -3016,53 +3038,87 @@ SCAM_REGEX = re.compile(
 )
 
 async def issue_warning(update, context, chat_id, user, is_external_link=False):
-    """Three strikes: friendly warning, strict warning, permanent ban."""
+    """Shared link/spam/flood strikes: warning, final warning, then ban."""
     with db_ctx() as conn:
         row = conn.execute(
             "SELECT count FROM warnings WHERE chat_id=? AND user_id=?",
             (chat_id, user.id),
         ).fetchone()
-        count = (int(row['count']) if row else 0) + 1
+        count = (int(row["count"]) if row else 0) + 1
         conn.execute(
             "INSERT INTO warnings(chat_id,user_id,count) VALUES(?,?,?) "
             "ON CONFLICT(chat_id,user_id) DO UPDATE SET count=excluded.count",
             (chat_id, user.id, count),
         )
     mention = user.mention_html()
-    thread_id = update.effective_message.message_thread_id if update.effective_message else None
-    silent = get_config(f'silent_{chat_id}', '0') == '1'
+    msg = update.effective_message
+    thread_id = getattr(msg, "message_thread_id", None) if msg else None
+    silent = get_config(f"silent_{chat_id}", "0") == "1"
     if count == 1:
-        text = f"⚠️ {mention} link/spam mat bhejo. BHALU ki nazar hai! 🐻"
+        text = f"⚠️ {mention} link/spam/flood allowed nahi hai. BHALU ki nazar hai! 🐻"
     elif count == 2:
-        text = f"🚨 {mention} ye aakhri warning hai. Agli baar permanent ban!"
+        text = f"🚨 {mention} aakhri warning. Agli violation par ban hoga!"
     else:
-        text = f"⛔ {mention} ko 3 strikes ke baad group se ban kiya gaya."
+        text = f"⛔ {mention} ko 3 combined strikes ke baad group se ban kiya gaya."
     try:
         if not silent:
-            await context.bot.send_message(chat_id=chat_id, message_thread_id=thread_id,
-                                           text=text, parse_mode='HTML')
+            await context.bot.send_message(
+                chat_id=chat_id, message_thread_id=thread_id,
+                text=text, parse_mode="HTML",
+            )
         if count >= 3:
-            await context.bot.ban_chat_member(chat_id=chat_id, user_id=user.id, revoke_messages=False)
+            await context.bot.ban_chat_member(
+                chat_id=chat_id, user_id=user.id, revoke_messages=False
+            )
     except TelegramError as e:
-        logger.warning(f"Warning/ban action failed in {chat_id}: {e}")
+        logger.warning("Warning/ban action failed in %s for %s: %s", chat_id, user.id, e)
 
 
 async def on_non_admin_group_command(update, context):
-    """Admin-only command by a non-admin: delete + warning only; never strike/ban."""
+    """Delete non-admin slash commands; 3 violations trigger a 24-hour mute."""
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if not msg or not user or chat.type not in ('group', 'supergroup'):
+    if not msg or not user or chat.type not in ("group", "supergroup"):
         return
-    if await is_user_admin(context, chat.id, user.id):
+    if user.id == context.bot.id or await is_user_admin(context, chat.id, user.id):
         return
     await safe_delete(msg)
-    try:
-        await context.bot.send_message(
-            chat_id=chat.id, message_thread_id=msg.message_thread_id,
-            text=f"⚠️ {user.mention_html()} ye command sirf admins ke liye hai. 😄",
-            parse_mode='HTML',
+    with db_ctx() as conn:
+        row = conn.execute(
+            "SELECT count FROM command_warnings WHERE chat_id=? AND user_id=?",
+            (chat.id, user.id),
+        ).fetchone()
+        count = (int(row["count"]) if row else 0) + 1
+        conn.execute(
+            "INSERT INTO command_warnings(chat_id,user_id,count) VALUES(?,?,?) "
+            "ON CONFLICT(chat_id,user_id) DO UPDATE SET count=excluded.count",
+            (chat.id, user.id, count),
         )
-    except TelegramError:
-        pass
+    try:
+        if count >= 3:
+            until = datetime.now(timezone.utc) + timedelta(hours=24)
+            await context.bot.restrict_chat_member(
+                chat_id=chat.id, user_id=user.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=until,
+            )
+            await context.bot.send_message(
+                chat_id=chat.id, message_thread_id=msg.message_thread_id,
+                text=f"🔇 {user.mention_html()} ne 3 baar unauthorized command use ki. 24 hours ke liye mute.",
+                parse_mode="HTML",
+            )
+            with db_ctx() as conn:
+                conn.execute(
+                    "UPDATE command_warnings SET count=0 WHERE chat_id=? AND user_id=?",
+                    (chat.id, user.id),
+                )
+        else:
+            await context.bot.send_message(
+                chat_id=chat.id, message_thread_id=msg.message_thread_id,
+                text=f"⚠️ {user.mention_html()} ye command sirf admins ke liye hai. Warning {count}/3.",
+                parse_mode="HTML",
+            )
+    except TelegramError as e:
+        logger.warning("Unauthorized command moderation failed in %s: %s", chat.id, e)
     raise ApplicationHandlerStop
 
 
@@ -3821,108 +3877,153 @@ async def cmd_setcount(update, context):
 _original_on_group_message = on_group_message
 
 async def on_group_message(update, context):
-    """Use original routing/moderation with 4-in-8 flood and scam screening."""
+    """Unified moderation, forwarded-media reposting, and topic-to-General routing."""
     if operations_stopped():
         return
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if not msg or not user or chat.type not in ('group','supergroup'):
+    if not msg or not user or chat.type not in ("group", "supergroup") or user.id == context.bot.id:
         return
-    # Existing groups are auto-registered on their next message too, so admins
-    # do not have to run /start again after updating or re-adding the bot.
-    ensure_group(chat.id, chat.title or 'Unnamed', f"Auto-registered (seen user ID: {user.id})")
+
+    ensure_group(chat.id, chat.title or "Unnamed", f"Auto-registered (seen user ID: {user.id})")
     pending_setup = awaiting_input.get((chat.id, user.id))
-    if pending_setup and pending_setup.get('mode') == 'create_topics' and msg.text and await is_user_admin(context, chat.id, user.id):
+    if pending_setup and pending_setup.get("mode") == "create_topics" and msg.text and await is_user_admin(context, chat.id, user.id):
         names = [x.strip() for x in msg.text.splitlines() if x.strip()]
         if len(names) != 3 or any(len(x) > 128 for x in names):
-            await msg.reply_text('⚠️ Teen topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.')
+            await msg.reply_text("⚠️ Teen topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.")
             return
-        labels = [('pics_topic','pics_name'),('videos_topic','videos_name'),('long_videos_topic','long_videos_name')]
+        labels = [("pics_topic", "pics_name"), ("videos_topic", "videos_name"), ("long_videos_topic", "long_videos_name")]
         made = []
         try:
             for name, (id_col, name_col) in zip(names, labels):
                 topic = await context.bot.create_forum_topic(chat_id=chat.id, name=name)
                 update_group_field(chat.id, id_col, topic.message_thread_id)
                 update_group_field(chat.id, name_col, name)
-                made.append(f'✅ {esc(name)}')
-            update_group_field(chat.id, 'setup_mode', 'topics')
+                made.append(f"✅ {esc(name)}")
+            update_group_field(chat.id, "setup_mode", "topics")
             awaiting_input.pop((chat.id, user.id), None)
             await safe_delete(msg)
-            await context.bot.send_message(chat.id, '✨ <b>Topics created!</b>\n' + '\n'.join(made), parse_mode='HTML')
+            await context.bot.send_message(chat.id, "✨ <b>Topics created!</b>\n" + "\n".join(made), parse_mode="HTML")
         except TelegramError as e:
-            await msg.reply_text(f'Topic create nahi ho paya: {esc(e)}', parse_mode='HTML')
+            await msg.reply_text(f"Topic create nahi ho paya: {esc(e)}", parse_mode="HTML")
         return
-    if not await is_user_admin(context, chat.id, user.id):
-        body = msg.text or msg.caption or ''
-        if SCAM_REGEX.search(body):
-            await safe_delete(msg)
-            await issue_warning(update, context, chat.id, user)
-            return
-    # Skip clearly empty media before it enters routing.
+
+    sender_is_admin = await is_user_admin(context, chat.id, user.id)
+    body = msg.text or msg.caption or ""
+    links = extract_all_links(msg, body)
+    # Hidden links are returned by entities; catch common bare social handles/domains too.
+    has_link = bool(links) or has_external_group_or_bot_link(body)
+    if has_link:
+        await safe_delete(msg)
+        # Report link text to group owner without exempting admins or bots.
+        report = "\n".join(links) if links else body.strip()
+        if report:
+            await notify_group_owner(context, chat.id, report, parse_mode=None)
+        await issue_warning(update, context, chat.id, user, is_external_link=True)
+        return
+
+    # Scam phrases count in the same shared warning pool (admins are not link-exempt,
+    # but scam/spam/flood checks remain member-focused).
+    if not sender_is_admin and SCAM_REGEX.search(body):
+        await safe_delete(msg)
+        await issue_warning(update, context, chat.id, user)
+        return
+
+    # Repeated identical text and flood violations share the same 3-strike counter.
+    if not sender_is_admin:
+        if msg.text and msg.text.strip():
+            clean = msg.text.strip().lower()
+            key = (chat.id, user.id)
+            last_text, repeats = user_last_texts.get(key, ("", 0))
+            repeats = repeats + 1 if clean == last_text else 1
+            user_last_texts[key] = (clean, repeats)
+            if repeats >= 3:
+                await safe_delete(msg)
+                await issue_warning(update, context, chat.id, user)
+                return
+        if not msg.media_group_id:
+            now_ts = time.time()
+            key = (chat.id, user.id)
+            timestamps = [t for t in user_timestamps.get(key, []) if now_ts - t <= FLOOD_WINDOW]
+            timestamps.append(now_ts)
+            user_timestamps[key] = timestamps
+            if len(timestamps) >= FLOOD_LIMIT:
+                user_timestamps[key] = []
+                await safe_delete(msg)
+                await issue_warning(update, context, chat.id, user)
+                return
+
     media_obj = msg.video or (msg.photo[-1] if msg.photo else None)
-    if media_obj is not None and getattr(media_obj, 'file_size', None) == 0:
+    if media_obj is not None and getattr(media_obj, "file_size", None) == 0:
         await safe_delete(msg)
         return
+
     grp = get_group(chat.id) or {}
     current_thread = msg.message_thread_id
 
-    # Admin-posted links go to the optional Links topic when it has been set.
-    # Non-admin links are deliberately left to the existing link-protection
-    # system below, so this correction never bypasses moderation.
-    if msg.text and extract_all_links(msg, msg.text):
-        sender_is_admin = await is_user_admin(context, chat.id, user.id)
-        links_topic = grp.get('links_topic')
-        if sender_is_admin and links_topic and current_thread != links_topic:
-            try:
-                await context.bot.copy_message(
-                    chat_id=chat.id,
-                    from_chat_id=chat.id,
-                    message_id=msg.message_id,
-                    message_thread_id=links_topic,
-                )
-                await safe_delete(msg)
-                return
-            except TelegramError as e:
-                logger.warning(
-                    f"Failed moving link message from topic {current_thread} to Links "
-                    f"in {chat.id}: {e}"
-                )
+    # Keep the existing @Bhalu Hi statistics shortcut.
+    if msg.text:
+        bot_username = (context.bot.username or "").lower()
+        lowered = msg.text.strip().lower()
+        tagged_bot = (bot_username and f"@{bot_username}" in lowered) or ("@bhalu" in lowered)
+        if tagged_bot and re.search(r"\bhi\b", lowered):
+            await msg.reply_text(await format_group_stats_message(context, chat.id), parse_mode="HTML")
+            return
 
-    # Any text reply/comment sent inside a non-General topic belongs in General.
-    # Copy the replied-to message there first to retain a visible reply preview;
-    # if Telegram cannot copy that context (for example, it was already deleted),
-    # the comment is still safely moved to General without the preview.
-    if msg.reply_to_message and msg.text and current_thread not in (None, 1):
+    # Photos/videos are cleanly reposted by Bhalu. Forwarded media always loses
+    # attribution and caption; ordinary uploads retain their original caption.
+    is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
+    clean_caption = None if is_forwarded else (msg.caption or None)
+    if msg.photo:
+        photo = msg.photo[-1]
+        ok = await route_media_item(
+            bot=context.bot, grp=grp, item_type="photo",
+            unique_key=photo.file_unique_id, file_id=photo.file_id,
+            sender_is_admin=sender_is_admin, fallback_general=True,
+            caption=clean_caption,
+        )
+        if ok:
+            await safe_delete(msg)
+        return
+    if msg.video:
+        video = msg.video
+        item_type = "long_video" if (video.duration or 0) > LONG_VIDEO_SECONDS else "video"
+        ok = await route_media_item(
+            bot=context.bot, grp=grp, item_type=item_type,
+            unique_key=video.file_unique_id, file_id=video.file_id,
+            sender_is_admin=sender_is_admin, fallback_general=True,
+            caption=clean_caption,
+        )
+        if ok:
+            await safe_delete(msg)
+        return
+
+    # Every plain text message in any non-General topic moves to General,
+    # not just replies. Copy first, then delete original only on success.
+    if msg.text and current_thread not in (None, 1):
         try:
-            general_reply_id = None
-            try:
-                copied_context = await context.bot.copy_message(
-                    chat_id=chat.id,
-                    from_chat_id=chat.id,
-                    message_id=msg.reply_to_message.message_id,
-                    message_thread_id=1,
-                )
-                general_reply_id = getattr(copied_context, 'message_id', None)
-            except TelegramError as context_error:
-                logger.info(
-                    f"Could not copy reply context to General in {chat.id}: {context_error}"
-                )
-
-            send_kwargs = {
-                'chat_id': chat.id,
-                'message_thread_id': 1,
-                'text': f"💬 <b>{esc(user.full_name)}:</b> {esc(msg.text)}",
-                'parse_mode': 'HTML',
+            kwargs = {
+                "chat_id": chat.id, "from_chat_id": chat.id,
+                "message_id": msg.message_id, "message_thread_id": 1,
             }
-            if general_reply_id:
-                send_kwargs['reply_to_message_id'] = general_reply_id
-            await context.bot.send_message(**send_kwargs)
+            copied_reply_id = None
+            if msg.reply_to_message:
+                try:
+                    copied = await context.bot.copy_message(
+                        chat_id=chat.id, from_chat_id=chat.id,
+                        message_id=msg.reply_to_message.message_id,
+                        message_thread_id=1,
+                    )
+                    copied_reply_id = getattr(copied, "message_id", None)
+                except TelegramError as e:
+                    logger.info("Could not copy reply context to General: %s", e)
+            if copied_reply_id:
+                kwargs["reply_to_message_id"] = copied_reply_id
+            await context.bot.copy_message(**kwargs)
             await safe_delete(msg)
             return
         except TelegramError as e:
-            logger.warning(
-                f"Failed moving reply from topic {current_thread} to General "
-                f"in {chat.id}: {e}"
-            )
+            logger.warning("Failed moving text from topic %s to General in %s: %s", current_thread, chat.id, e)
+            return
 
     await _original_on_group_message(update, context)
 
