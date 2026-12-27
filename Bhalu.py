@@ -3352,7 +3352,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if is_owner(user.id) and msg.reply_to_message and owner_id:
         with db_ctx() as conn:
             mapping = conn.execute(
-                "SELECT user_id, user_chat_id FROM private_chat_map WHERE owner_message_id = ?",
+                "SELECT user_id, user_chat_id FROM private_chat_messages WHERE owner_message_id = ? AND direction='incoming'",
                 (msg.reply_to_message.message_id,),
             ).fetchone()
         if mapping:
@@ -3363,10 +3363,14 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     message_id=msg.message_id,
                 )
                 with db_ctx() as conn:
+                    now = datetime.now(timezone.utc).isoformat()
                     conn.execute(
-                        "INSERT OR REPLACE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
-                        (msg.message_id, copied.message_id, int(mapping["user_id"]),
-                         int(mapping["user_chat_id"]), datetime.now(timezone.utc).isoformat()),
+                        "INSERT OR IGNORE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                        (msg.message_id, copied.message_id, int(mapping["user_id"]), int(mapping["user_chat_id"]), now),
+                    )
+                    conn.execute(
+                        "INSERT INTO private_chat_messages(owner_message_id,user_message_id,user_id,user_chat_id,direction,created_at) VALUES(?,?,?,?,?,?)",
+                        (msg.message_id, copied.message_id, int(mapping["user_id"]), int(mapping["user_chat_id"]), "outgoing", now),
                     )
             except TelegramError as e:
                 logger.warning("Private owner reply delivery failed: %s", e)
@@ -3377,8 +3381,8 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_owner(user.id) and msg.reply_to_message and owner_id:
         with db_ctx() as conn:
             mapping = conn.execute(
-                "SELECT user_id, user_chat_id FROM private_chat_map WHERE user_message_id = ?",
-                (msg.reply_to_message.message_id,),
+                "SELECT user_id, user_chat_id FROM private_chat_messages WHERE user_message_id = ? AND user_chat_id = ? AND direction='outgoing'",
+                (msg.reply_to_message.message_id, msg.chat_id),
             ).fetchone()
         if mapping and int(mapping["user_id"]) == user.id:
             try:
@@ -3388,10 +3392,14 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     message_id=msg.message_id,
                 )
                 with db_ctx() as conn:
+                    now = datetime.now(timezone.utc).isoformat()
                     conn.execute(
-                        "INSERT OR REPLACE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
-                        (copied.message_id, msg.message_id, user.id, msg.chat_id,
-                         datetime.now(timezone.utc).isoformat()),
+                        "INSERT OR IGNORE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                        (copied.message_id, msg.message_id, user.id, msg.chat_id, now),
+                    )
+                    conn.execute(
+                        "INSERT INTO private_chat_messages(owner_message_id,user_message_id,user_id,user_chat_id,direction,created_at) VALUES(?,?,?,?,?,?)",
+                        (copied.message_id, msg.message_id, user.id, msg.chat_id, "incoming", now),
                     )
             except TelegramError as e:
                 logger.warning("Private user reply relay failed: %s", e)
@@ -3419,12 +3427,17 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 from_chat_id=msg.chat_id,
                 message_id=msg.message_id,
             )
+            now = datetime.now(timezone.utc).isoformat()
             with db_ctx() as conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
-                    (copied.message_id, msg.message_id, user.id, msg.chat_id,
-                     datetime.now(timezone.utc).isoformat()),
+                    "INSERT OR IGNORE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                    (copied.message_id, msg.message_id, user.id, msg.chat_id, now),
                 )
+                conn.execute(
+                    "INSERT INTO private_chat_messages(owner_message_id,user_message_id,user_id,user_chat_id,direction,created_at) VALUES(?,?,?,?,?,?)",
+                    (copied.message_id, msg.message_id, user.id, msg.chat_id, "incoming", now),
+                )
+            record_private_thread(user.id, msg.chat_id, user.full_name, user.username, unread_delta=1)
         except TelegramError as e:
             logger.warning("Private user message relay failed for %s: %s", user.id, e)
             await msg.reply_text("⚠️ Message owner tak nahi pahunch paya. Thodi der baad try karein.")
