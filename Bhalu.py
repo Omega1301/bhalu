@@ -148,6 +148,8 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS bot_config ( key TEXT PRIMARY KEY, value TEXT ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_map ( owner_message_id INTEGER, user_message_id INTEGER, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, created_at TEXT, UNIQUE(owner_message_id), UNIQUE(user_message_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_threads ( user_id INTEGER PRIMARY KEY, user_chat_id INTEGER NOT NULL, display_name TEXT DEFAULT 'User', username TEXT DEFAULT '', last_at TEXT, unread_count INTEGER DEFAULT 0 ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_state ( owner_id INTEGER PRIMARY KEY, selected_user_id INTEGER DEFAULT 0 ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield ( user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', alias TEXT DEFAULT '', photo_file_id TEXT DEFAULT '', requested_at TEXT, approved_at TEXT ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield_requests ( user_id INTEGER PRIMARY KEY, requested_at TEXT NOT NULL ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS shield_chat_links ( token TEXT PRIMARY KEY, protected_user_id INTEGER NOT NULL, created_at TEXT NOT NULL ) """)
@@ -1254,17 +1256,66 @@ def _ui_btn(label, callback):
     return InlineKeyboardButton(label, callback_data=callback)
 
 
+def get_selected_private_chat(owner_id: int) -> int:
+    with db_ctx() as conn:
+        row = conn.execute("SELECT selected_user_id FROM private_chat_state WHERE owner_id=?", (owner_id,)).fetchone()
+    return int(row["selected_user_id"] or 0) if row else 0
+
+
+def set_selected_private_chat(owner_id: int, user_id: int = 0):
+    with db_ctx() as conn:
+        conn.execute(
+            "INSERT INTO private_chat_state(owner_id,selected_user_id) VALUES(?,?) "
+            "ON CONFLICT(owner_id) DO UPDATE SET selected_user_id=excluded.selected_user_id",
+            (owner_id, user_id),
+        )
+        if user_id:
+            conn.execute("UPDATE private_chat_threads SET unread_count=0 WHERE user_id=?", (user_id,))
+
+
+def record_private_thread(user_id: int, chat_id: int, display_name: str = "", username: str = "", unread_delta: int = 0):
+    now = datetime.now(timezone.utc).isoformat()
+    with db_ctx() as conn:
+        conn.execute(
+            "INSERT INTO private_chat_threads(user_id,user_chat_id,display_name,username,last_at,unread_count) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
+            "user_chat_id=excluded.user_chat_id,"
+            "display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE private_chat_threads.display_name END,"
+            "username=CASE WHEN excluded.username != '' THEN excluded.username ELSE private_chat_threads.username END,"
+            "last_at=excluded.last_at,unread_count=MAX(0,private_chat_threads.unread_count+?)",
+            (user_id, chat_id, display_name or "User", username or "", now, max(0, unread_delta), unread_delta),
+        )
+
+
 async def show_main_menu(update, context, edit=False):
     uid = update.effective_user.id
-    rows = [[_ui_btn("💬 CHAT BOX", "ui:chat")]]
+    rows = []
     if is_owner(uid):
         rows.append([_ui_btn("⚙️ CONTROL CENTRE", "ui:control")])
+    rows.append([_ui_btn("💬 PERSONAL CHAT", "ui:chat")])
     markup = InlineKeyboardMarkup(rows)
-    body = "🐻 <b>BHALU</b>\\nChoose an option:"
+    body = ("🐻 <b>BHALU</b>\\nMain Menu\\n\\n"
+            "📌 Is message ko ek baar Telegram se Pin kar dein. Bhalu isi menu message ko update karega.")
     if edit and update.callback_query:
         await update.callback_query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
+        message_id = update.callback_query.message.message_id
     else:
-        await context.bot.send_message(chat_id=update.effective_chat.id, text=body, parse_mode="HTML", reply_markup=markup)
+        message_id = 0
+        if is_owner(uid):
+            saved_id = get_config(f"dm_menu_message_{uid}", "0")
+            if saved_id.isdigit() and int(saved_id) > 0:
+                try:
+                    await context.bot.edit_message_text(chat_id=uid, message_id=int(saved_id), text=body,
+                                                        parse_mode="HTML", reply_markup=markup)
+                    message_id = int(saved_id)
+                except TelegramError:
+                    message_id = 0
+        if not message_id:
+            sent = await context.bot.send_message(chat_id=update.effective_chat.id, text=body,
+                                                  parse_mode="HTML", reply_markup=markup)
+            message_id = sent.message_id
+    if is_owner(uid) and message_id:
+        set_config(f"dm_menu_message_{uid}", str(message_id))
 
 
 async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
