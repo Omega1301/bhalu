@@ -1426,12 +1426,13 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_owner(uid) or len(parts)!=3 or not parts[2].isdigit(): return
         await q.edit_message_text("👤 <b>Member conversation</b>\\nMember ID: <code>"+parts[2]+"</code>\\nUs member ke copied message par native Reply karke jawab dein. Har member ki mapping alag hai.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Active Chats","ui:active")]])); return
     if action=="shield":
-        kb=InlineKeyboardMarkup([[_ui_btn("📥 Pending Requests","profile:inbox"),_ui_btn("👥 Protected Users","profile:users")],[_ui_btn("🔎 Shield Monitor","ui:shieldmonitor")],[_ui_btn("⬅️ Control Centre","ui:control")]])
+        kb=InlineKeyboardMarkup([[_ui_btn("📥 Pending Requests","profile:inbox"),_ui_btn("👥 Protected Users","profile:users")],[_ui_btn("🔎 Shield Monitor","ui:shieldmonitor")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]])
         await q.edit_message_text("🛡 <b>PROFILE SHIELD</b>",parse_mode="HTML",reply_markup=kb); return
     if action=="shieldmonitor":
         with db_ctx() as conn:
             rows=conn.execute("SELECT session_id,status,protected_user_id FROM shield_chat_sessions ORDER BY session_id DESC LIMIT 30").fetchall()
         kb=[[_ui_btn("Session #"+str(r["session_id"])+" · "+r["status"],"ui:shieldview:"+str(r["session_id"]))] for r in rows]
+        kb.append([_ui_btn("💬 Personal Chat","ui:chat")])
         kb.append([_ui_btn("⬅️ Profile Shield","ui:shield")])
         await q.edit_message_text("🔐 <b>SHIELD MONITOR · OWNER ONLY</b>\\nProtected conversations, each in a separate session.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
     if action=="shieldview":
@@ -1442,7 +1443,7 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logs=conn.execute("SELECT owner_message_id FROM shield_chat_audit WHERE session_id=? ORDER BY audit_id DESC LIMIT 20",(sid,)).fetchall()
         if not row:
             await q.answer("Session not found.",show_alert=True); return
-        await q.edit_message_text("🔐 <b>Shield session #"+str(sid)+"</b>\\nProtected ID: <code>"+str(row["protected_user_id"])+"</code>\\nPeer: "+esc(row["peer_name"] or "Guest")+"\\nStatus: "+esc(row["status"])+"\\nAudit copies: "+str(len(logs)),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Shield Monitor","ui:shieldmonitor")]]))
+        await q.edit_message_text("🔐 <b>Shield session #"+str(sid)+"</b>\\nProtected ID: <code>"+str(row["protected_user_id"])+"</code>\\nPeer: "+esc(row["peer_name"] or "Guest")+"\\nStatus: "+esc(row["status"])+"\\nAudit copies: "+str(len(logs)),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Shield Monitor","ui:shieldmonitor")]]))
         for log in reversed(logs):
             try: await context.bot.copy_message(chat_id=uid,from_chat_id=uid,message_id=int(log["owner_message_id"]))
             except TelegramError: pass
@@ -1450,6 +1451,7 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action=="groups":
         with db_ctx() as conn: rows=conn.execute("SELECT chat_id,title,is_active FROM groups ORDER BY title LIMIT 40").fetchall()
         kb=[[_ui_btn(("🟢 " if r["is_active"] else "⚪ ")+(r["title"] or str(r["chat_id"]))[:38],"ui:groupinfo:"+str(r["chat_id"]))] for r in rows]
+        kb.append([_ui_btn("💬 Personal Chat","ui:chat")])
         kb.append([_ui_btn("⬅️ Control Centre","ui:control")])
         await q.edit_message_text("👥 <b>GROUP MANAGEMENT</b>\\nSelect group:",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
     if action=="groupinfo":
@@ -1457,7 +1459,7 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with db_ctx() as conn: r=conn.execute("SELECT * FROM groups WHERE chat_id=?",(int(parts[2]),)).fetchone()
         if not r: await q.answer("Group not found.",show_alert=True); return
         body=f"👥 <b>{esc(r['title'])}</b>\\nStatus: {'Active' if r['is_active'] else 'Inactive'}\\nPics: {r['pics_topic'] or 'Not set'}\\nVideos: {r['videos_topic'] or 'Not set'}\\nLong Videos: {r['long_videos_topic'] or 'Not set'}\\nStickers: {r['sticker_topic'] or 'Not set'}"
-        await q.edit_message_text(body,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Groups","ui:groups")]])); return
+        await q.edit_message_text(body,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Groups","ui:groups")]])); return
     if action=="scheduler":
         await q.edit_message_text("⏱ <b>SCHEDULER</b>\\nExisting scheduler and delivery engine unchanged. Media queue setup and target selection continue through the existing workflow. Routine DM controls will be converted to buttons where the current flow supports it.",parse_mode="HTML",reply_markup=back_control); return
     if action=="media":
