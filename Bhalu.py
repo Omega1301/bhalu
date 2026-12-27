@@ -1324,7 +1324,7 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid=q.from_user.id
     parts=(q.data or "").split(":")
     action=parts[1] if len(parts)>1 else ""
-    owner_actions={"control","groups","shield","shieldmonitor","shieldview","scheduler","media","stats","settings","backup","groupinfo"}
+    owner_actions={"control","groups","shield","shieldmonitor","shieldview","scheduler","media","stats","settings","backup","groupinfo","schedpause","schedresume","schedselect","schedqueue","schedpending","schedskipped","schedhistory","schedretry","schedclearconfirm","schedclear","backupnow","restorehelp"}
     if action in owner_actions and not is_owner(uid):
         await q.answer("Sirf owner ke liye.", show_alert=True)
         return
@@ -1469,9 +1469,85 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         body=f"👥 <b>{esc(r['title'])}</b>\\nStatus: {'Active' if r['is_active'] else 'Inactive'}\\nPics: {r['pics_topic'] or 'Not set'}\\nVideos: {r['videos_topic'] or 'Not set'}\\nLong Videos: {r['long_videos_topic'] or 'Not set'}\\nStickers: {r['sticker_topic'] or 'Not set'}"
         await q.edit_message_text(body,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Groups","ui:groups")]])); return
     if action=="scheduler":
-        await q.edit_message_text("⏱ <b>SCHEDULER</b>\\nExisting scheduler and delivery engine unchanged. Media queue setup and target selection continue through the existing workflow. Routine DM controls will be converted to buttons where the current flow supports it.",parse_mode="HTML",reply_markup=back_control); return
+        paused = get_config(f"scheduler_paused_{uid}", "0") == "1"
+        with db_ctx() as conn:
+            pending = conn.execute("SELECT COUNT(*) FROM schedule_deliveries WHERE user_id=? AND status='pending'", (uid,)).fetchone()[0]
+            skipped = conn.execute("SELECT COUNT(*) FROM schedule_deliveries WHERE user_id=? AND status='skipped'", (uid,)).fetchone()[0]
+            sent = conn.execute("SELECT COUNT(*) FROM schedule_deliveries WHERE user_id=? AND status='sent'", (uid,)).fetchone()[0]
+        kb = [
+            [_ui_btn("⏸ Pause Scheduler" if not paused else "▶️ Resume Scheduler", "ui:schedpause" if not paused else "ui:schedresume")],
+            [_ui_btn("🎯 Select Destinations", "ui:schedselect"), _ui_btn("📊 Queue Status", "ui:schedqueue")],
+            [_ui_btn("🕒 Pending Deliveries", "ui:schedpending"), _ui_btn("⚠️ Skipped Deliveries", "ui:schedskipped")],
+            [_ui_btn("🔄 Retry Skipped", "ui:schedretry"), _ui_btn("📜 Delivery History", "ui:schedhistory")],
+            [_ui_btn("🗑 Clear Pending Queue", "ui:schedclearconfirm")],
+            [_ui_btn("💬 Personal Chat", "ui:chat")], [_ui_btn("⬅️ Control Centre", "ui:control")]
+        ]
+        await q.edit_message_text(
+            "⏱ <b>SCHEDULER CONTROL</b>\\n"
+            f"Status: {'⏸ Paused' if paused else '▶️ Running'}\\n"
+            f"Pending: {pending} · Sent: {sent} · Skipped: {skipped}\\n\\n"
+            "Destination select karne ke baad isi DM mein media bhejo. Existing delivery engine unchanged rahega.",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
+    if action in {"schedpause", "schedresume"}:
+        eligible = await get_admin_groups_for_user(context.bot, uid)
+        if not eligible:
+            await q.edit_message_text("⚠️ Scheduler controls ke liye kam se kam ek active admin destination chahiye.", reply_markup=back_control); return
+        set_config(f"scheduler_paused_{uid}", "1" if action=="schedpause" else "0")
+        await q.edit_message_text("⏸ Scheduler paused. Queue safe hai." if action=="schedpause" else "▶️ Scheduler resumed. Pending queue process hogi.",
+            reply_markup=InlineKeyboardMarkup([[_ui_btn("⏱ Scheduler", "ui:scheduler")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]])); return
+    if action=="schedselect":
+        eligible = await get_admin_groups_for_user(context.bot, uid)
+        if not eligible:
+            await q.edit_message_text("⚠️ Bhalu ko pehle kisi group/channel mein admin banayein.", reply_markup=back_control); return
+        kb = _build_schedule_keyboard(uid, eligible).inline_keyboard
+        kb = list(kb) + [[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Scheduler","ui:scheduler")]]
+        await q.edit_message_text("🎯 <b>SCHEDULER DESTINATIONS</b>\\nSelect/deselect destinations. Phir isi DM mein photos/videos bhejein.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
+    if action=="schedqueue":
+        await q.edit_message_text(_scheduler_status_text(uid), parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[_ui_btn("🔄 Refresh","ui:scheduler")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Scheduler","ui:scheduler")]])); return
+    if action in {"schedpending","schedskipped","schedhistory"}:
+        status = {"schedpending":"pending","schedskipped":"skipped","schedhistory":"sent"}[action]
+        with db_ctx() as conn:
+            rows = conn.execute(
+                "SELECT d.delivery_id,d.batch_id,d.item_id,d.error_msg,d.updated_at,COALESCE(g.title,c.title,'Destination') AS title,i.media_type "
+                "FROM schedule_deliveries d LEFT JOIN groups g ON g.chat_id=d.chat_id LEFT JOIN channels c ON c.chat_id=d.chat_id "
+                "LEFT JOIN schedule_items i ON i.item_id=d.item_id WHERE d.user_id=? AND d.status=? ORDER BY d.delivery_id DESC LIMIT 20",
+                (uid,status)).fetchall()
+        heading = {"pending":"🕒 PENDING DELIVERIES","skipped":"⚠️ SKIPPED DELIVERIES","sent":"📜 RECENT DELIVERY HISTORY"}[action]
+        lines = [f"<b>{heading}</b>"]
+        if rows:
+            for r in rows:
+                line=f"• #{r['delivery_id']} · Batch #{r['batch_id']} · {esc(r['media_type'] or 'item')} → <b>{esc(r['title'] or 'Destination')}</b>"
+                if status=="skipped" and r["error_msg"]:
+                    line += f"\\n  <code>{esc((r['error_msg'] or '')[:100])}</code>"
+                lines.append(line)
+        else:
+            lines.append("Koi record nahi mila.")
+        kb = [[_ui_btn("⏱ Scheduler","ui:scheduler")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]]
+        await q.edit_message_text("\\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
+    if action=="schedretry":
+        with db_ctx() as conn:
+            cur=conn.execute("UPDATE schedule_deliveries SET status='pending',error_msg='',updated_at=? WHERE user_id=? AND status='skipped'",
+                (datetime.now(timezone.utc).isoformat(),uid))
+        await q.edit_message_text(f"🔄 {cur.rowcount} skipped deliveries queue mein wapas daal di. Already sent deliveries ko touch nahi kiya.",
+            reply_markup=InlineKeyboardMarkup([[_ui_btn("⏱ Scheduler","ui:scheduler")],[_ui_btn("💬 Personal Chat","ui:chat")]])); return
+    if action=="schedclearconfirm":
+        await q.edit_message_text("⚠️ <b>Pending queue clear karni hai?</b> Sirf pending deliveries cancel hongi. Sent aur skipped records safe rahenge.",
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("🗑 Confirm Clear","ui:schedclear"),_ui_btn("❌ Cancel","ui:scheduler")],[_ui_btn("💬 Personal Chat","ui:chat")]])); return
+    if action=="schedclear":
+        with db_ctx() as conn:
+            cur=conn.execute("DELETE FROM schedule_deliveries WHERE user_id=? AND status='pending'",(uid,))
+        dm_draft_queues.pop(uid,None)
+        await q.edit_message_text(f"🗑 {cur.rowcount} pending deliveries clear kar di.",
+            reply_markup=InlineKeyboardMarkup([[_ui_btn("⏱ Scheduler","ui:scheduler")],[_ui_btn("💬 Personal Chat","ui:chat")]])); return
     if action=="media":
-        await q.edit_message_text("🗂 <b>MEDIA MANAGEMENT</b>\\nExisting categories: Pics, Videos, Long Videos, Stickers and General. Sorting logic untouched. Group/topic mapping Group Management mein dekhein.",parse_mode="HTML",reply_markup=back_control); return
+        with db_ctx() as conn:
+            rows=conn.execute("SELECT item_type,COUNT(*) AS n FROM media_items GROUP BY item_type ORDER BY item_type").fetchall()
+            group_rows=conn.execute("SELECT title,stats_pics,stats_videos,stats_long,stats_links,stats_captions FROM groups WHERE is_active=1 ORDER BY title LIMIT 12").fetchall()
+        lines=["🗂 <b>MEDIA MANAGEMENT</b>","<b>Tracked media by type:</b>"]
+        lines.extend([f"• {esc(r['item_type'] or 'Other')}: {r['n']}" for r in rows] or ["• Abhi media records nahi hain."])
+        lines.append("\\n<b>Group counters:</b>")
+        lines.extend([f"• {esc(r['title'] or 'Group')}: Pics {r['stats_pics'] or 0} · Videos {r['stats_videos'] or 0} · Long {r['stats_long'] or 0}" for r in group_rows] or ["• No active groups."])
+        await q.edit_message_text("\\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("👥 Group Management","ui:groups")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]])); return
     if action=="stats":
         with db_ctx() as conn:
             groups=conn.execute("SELECT COUNT(*) n FROM groups WHERE is_active=1").fetchone()["n"]
@@ -1481,9 +1557,37 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             media=conn.execute("SELECT COUNT(*) n FROM media_items").fetchone()["n"]
         await q.edit_message_text(f"📊 <b>STATISTICS</b>\\nActive groups: {groups}\\nActive channels: {channels}\\nProtected members: {protected}\\nActive Shield chats: {sessions}\\nTracked media: {media}",parse_mode="HTML",reply_markup=back_control); return
     if action=="settings":
-        await q.edit_message_text("🔐 <b>SETTINGS & PROTECTION</b>\\nExisting moderation, link protection, flood controls, warnings, welcome/exit and rules remain unchanged. Group-specific configuration is available under Group Management.",parse_mode="HTML",reply_markup=back_control); return
+        with db_ctx() as conn:
+            active_groups=conn.execute("SELECT COUNT(*) FROM groups WHERE is_active=1").fetchone()[0]
+            shielded=conn.execute("SELECT COUNT(*) FROM profile_shield WHERE status='approved'").fetchone()[0]
+            warning_rows=conn.execute("SELECT COUNT(*) FROM warnings WHERE count>0").fetchone()[0]
+        body=("🔐 <b>SETTINGS & PROTECTION</b>\\n"
+              "Protection modules are running from the existing group configuration. Is panel se current state dekhein; moderation engine ko yahan se change nahi kiya ja raha.\\n\\n"
+              f"Active groups: {active_groups}\\nApproved Profile Shield users: {shielded}\\nUsers with warnings: {warning_rows}\\n\\n"
+              "Group-wise welcome, exit, rules aur topic settings dekhne ke liye Group Management kholein.")
+        await q.edit_message_text(body,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("👥 Group Management","ui:groups")],[_ui_btn("🛡 Profile Shield","ui:shield")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]])); return
     if action=="backup":
-        await q.edit_message_text("💾 <b>BACKUP & RESTORE</b>\\nAutomatic backup continues unchanged. Existing owner-only manual backup/restore workflow remains available.",parse_mode="HTML",reply_markup=back_control); return
+        await q.edit_message_text("💾 <b>BACKUP & RESTORE</b>\\nBackup se current Bhalu database ki safe copy milegi. Restore ke liye apni .db file yahin DM mein bhejein, phir confirmation button dabayein.",
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("📤 Create Backup Now","ui:backupnow")],[_ui_btn("📥 Restore Instructions","ui:restorehelp")],[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]])); return
+    if action=="backupnow":
+        if not is_owner(uid): return
+        if not os.path.exists(DB_PATH):
+            await q.edit_message_text("⚠️ Database file nahi mili.",reply_markup=back_control); return
+        snap=_create_sqlite_snapshot()
+        try:
+            with open(snap,"rb") as fh:
+                await context.bot.send_document(chat_id=uid,document=fh,
+                    filename=f"bhalu_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.db",
+                    caption="💾 Bhalu Safe Database Snapshot. Restore ke liye ye file isi DM mein bhejein.")
+            await q.edit_message_text("✅ Backup file aapke DM mein bhej di.",reply_markup=back_control)
+        except Exception as e:
+            await q.edit_message_text(f"❌ Backup failed: {esc(e)}",parse_mode="HTML",reply_markup=back_control)
+        finally:
+            if os.path.exists(snap): os.remove(snap)
+        return
+    if action=="restorehelp":
+        await q.edit_message_text("📥 <b>RESTORE</b>\\nApni valid .db / .sqlite / .sqlite3 backup file Bhalu ke isi DM mein bhejein. File verify hone ke baad Confirm Restore ka button aayega.",
+            parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Backup & Restore","ui:backup")]])); return
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5177,6 +5281,8 @@ async def start_bot():
     app.add_handler(CommandHandler("emergencykill", cmd_emergencykill))
     app.add_handler(CommandHandler("emergencyresume", cmd_emergencyresume))
 
+    app.add_handler(CommandHandler("restoredb", cmd_restoredb))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, on_restore_document), group=-1)
     app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
@@ -5194,6 +5300,7 @@ async def start_bot():
     app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
     app.add_handler(CallbackQueryHandler(on_profile_callback, pattern="^profile:"))
     app.add_handler(CallbackQueryHandler(on_dm_ui_callback, pattern="^ui:"))
+    app.add_handler(CallbackQueryHandler(on_restore_callback, pattern="^restore:"))
     app.add_handler(CallbackQueryHandler(on_shield_chat_callback, pattern="^shieldchat:"))
 
     app.add_handler(
