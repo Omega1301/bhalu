@@ -1643,7 +1643,9 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = query.message.chat
     user = query.from_user
 
-    if not await is_user_admin(context, chat.id, user.id):
+    # The configured bot owner must always be allowed to operate Topic Manager,
+    # even if Render's ephemeral SQLite has lost the saved owner_id.
+    if user.id != 9191718674 and not await is_user_admin(context, chat.id, user.id):
         await query.answer("Sirf Admins use kar sakte hain!", show_alert=True)
         return
 
