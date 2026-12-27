@@ -147,6 +147,8 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS bot_config ( key TEXT PRIMARY KEY, value TEXT ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_map ( owner_message_id INTEGER, user_message_id INTEGER, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, created_at TEXT, UNIQUE(owner_message_id), UNIQUE(user_message_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield ( user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', alias TEXT DEFAULT '', photo_file_id TEXT DEFAULT '', requested_at TEXT, approved_at TEXT ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield_requests ( user_id INTEGER PRIMARY KEY, requested_at TEXT NOT NULL ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS groups ( chat_id INTEGER PRIMARY KEY, title TEXT, locked_title TEXT, setup_mode TEXT DEFAULT 'pending', added_by TEXT, joined_at TEXT, pics_topic INTEGER, videos_topic INTEGER, long_videos_topic INTEGER, links_topic INTEGER, captions_topic INTEGER, pics_name TEXT DEFAULT 'Pics', videos_name TEXT DEFAULT 'Videos', long_videos_name TEXT DEFAULT 'Long Videos', links_name TEXT DEFAULT 'Links', captions_name TEXT DEFAULT 'Captions', stats_pics INTEGER DEFAULT 0, stats_videos INTEGER DEFAULT 0, stats_long INTEGER DEFAULT 0, stats_links INTEGER DEFAULT 0, stats_captions INTEGER DEFAULT 0 ) """)
 
@@ -1171,12 +1173,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
     if chat.type == "private":
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🛡 Request Profile Shield", callback_data="profile:request")],
+            [InlineKeyboardButton("👤 Set / Change Alias", callback_data="profile:alias")],
+            [InlineKeyboardButton("🖼 Upload Profile Picture", callback_data="profile:photo")],
+            [InlineKeyboardButton("⚙️ Owner Shield Panel", callback_data="profile:panel")],
+        ])
         await update.message.reply_text(
             "🐻 <b>Bhalu Bot Active!</b>\n\n"
             "Mujhe kisi bhi Forum Group me Admin bana kar add karo aur wahan <code>/start</code> chalao.\n"
             "Aap yahan DM kar sakte hain; aapka message Bhalu ke owner tak privately pahunchega. Owner ke reply ka jawab yahin milega.\n"
-            "Group Admins DM me <code>/schedule</code> bhejkar apne groups ke liye media schedule kar sakte hain.\n"
-            "Saari commands ke liye <code>/help</code> bhejein.",
+            "🛡 Profile Shield ke liye neeche buttons use karein.\n"
+            "Group Admins DM me <code>/schedule</code> bhejkar apne groups ke liye media schedule kar sakte hain.",
+            reply_markup=keyboard,
             parse_mode="HTML",
         )
         return
@@ -1212,6 +1221,107 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
+
+
+
+async def on_profile_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    user = q.from_user
+    data = q.data or ""
+    owner_id = get_owner_id()
+    await q.answer()
+    if data == "profile:request":
+        with db_ctx() as conn:
+            row = conn.execute("SELECT status FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+            if row and row["status"] == "approved":
+                await q.message.reply_text("🛡 Aapka Profile Shield already active hai.")
+                return
+            conn.execute("INSERT OR REPLACE INTO profile_shield(user_id,status,requested_at) VALUES(?,?,?)",
+                         (user.id, "pending", datetime.now(timezone.utc).isoformat()))
+        if owner_id:
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Approve", callback_data=f"profile:approve:{user.id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"profile:reject:{user.id}")
+            ]])
+            try:
+                await context.bot.send_message(owner_id,
+                    f"🛡 <b>Profile Shield request</b>\nName: {esc(user.full_name)}\n"
+                    f"Username: @{esc(user.username or 'none')}\nID: <code>{user.id}</code>",
+                    parse_mode="HTML", reply_markup=kb)
+            except TelegramError:
+                pass
+        await q.message.reply_text("📨 Request owner ko bhej di. Approval ke baad alias aur photo set kar sakte hain.")
+        return
+    if data == "profile:panel":
+        if not is_owner(user.id):
+            await q.answer("Sirf owner ke liye.", show_alert=True)
+            return
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📥 Pending requests", callback_data="profile:inbox")],
+            [InlineKeyboardButton("👥 Protected users", callback_data="profile:users")]
+        ])
+        await q.message.reply_text("🛡 <b>Profile Shield Control</b>", parse_mode="HTML", reply_markup=kb)
+        return
+    if data == "profile:alias":
+        with db_ctx() as conn:
+            row=conn.execute("SELECT status FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+        if not row or row["status"] != "approved":
+            await q.message.reply_text("Pehle Profile Shield approval request bhejein.")
+            return
+        context.user_data["profile_alias_pending"]=True
+        await q.message.reply_text("Apna display alias bhejein (maximum 32 characters).")
+        return
+    if data == "profile:photo":
+        with db_ctx() as conn:
+            row=conn.execute("SELECT status FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+        if not row or row["status"] != "approved":
+            await q.message.reply_text("Pehle Profile Shield approval request bhejein.")
+            return
+        context.user_data["profile_photo_pending"]=True
+        await q.message.reply_text("Apni profile picture yahan photo ke roop mein bhejein.")
+        return
+    if data == "profile:inbox" or data == "profile:users":
+        if not is_owner(user.id):
+            await q.answer("Sirf owner ke liye.", show_alert=True)
+            return
+        status = "pending" if data.endswith("inbox") else "approved"
+        with db_ctx() as conn:
+            rows=conn.execute("SELECT user_id,alias FROM profile_shield WHERE status=? ORDER BY requested_at DESC LIMIT 30",(status,)).fetchall()
+        if not rows:
+            await q.message.reply_text("Is list mein abhi koi user nahi hai.")
+            return
+        for row in rows:
+            uid=int(row["user_id"])
+            if status == "pending":
+                kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve",callback_data=f"profile:approve:{uid}"),
+                                          InlineKeyboardButton("❌ Reject",callback_data=f"profile:reject:{uid}")]])
+                await q.message.reply_text(f"Pending request: <code>{uid}</code>",parse_mode="HTML",reply_markup=kb)
+            else:
+                kb=InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Revoke access",callback_data=f"profile:revoke:{uid}")]])
+                await q.message.reply_text(f"Protected user: <code>{uid}</code> | {esc(row['alias'] or 'Alias not set')}",
+                                           parse_mode="HTML",reply_markup=kb)
+        return
+    parts=data.split(":")
+    if len(parts)==3 and parts[1] in ("approve","reject","revoke"):
+        if not is_owner(user.id):
+            await q.answer("Sirf owner action le sakta hai.", show_alert=True)
+            return
+        uid=int(parts[2])
+        action=parts[1]
+        with db_ctx() as conn:
+            if action=="approve":
+                conn.execute("UPDATE profile_shield SET status='approved',approved_at=? WHERE user_id=?",
+                             (datetime.now(timezone.utc).isoformat(),uid))
+            else:
+                conn.execute("UPDATE profile_shield SET status=? WHERE user_id=?",
+                             ("rejected" if action=="reject" else "revoked",uid))
+        try:
+            await context.bot.send_message(uid,
+                "✅ Profile Shield approved. /start ke buttons se alias aur profile picture set karein."
+                if action=="approve" else "ℹ️ Profile Shield request/access reject ya revoke kar diya gaya hai.")
+        except TelegramError:
+            pass
+        await q.edit_message_text(("✅ Approved" if action=="approve" else "❌ Rejected" if action=="reject" else "🚫 Access revoked"))
 
 async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -2077,7 +2187,7 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
         target_topic = grp.get("sticker_topic")
         stat_col = None
     elif item_type == "long_video":
-        target_topic = grp.get("long_videos_topic") or grp.get("videos_topic")
+        target_topic = grp.get("long_videos_topic")
         stat_col = "stats_long"
     else:
         target_topic = grp.get("videos_topic")
@@ -2738,6 +2848,31 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user = update.effective_user
     if not msg or not user or user.is_bot:
         return
+
+    # Profile Shield setup: alias and avatar are supplied privately by the member.
+    with db_ctx() as conn:
+        shield_row = conn.execute("SELECT * FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+    shield = dict(shield_row) if shield_row else None
+    if shield and shield.get("status") == "approved":
+        if context.user_data.get("profile_alias_pending"):
+            alias = (msg.text or "").strip()
+            if not alias or len(alias) > 32 or any(ord(c) < 32 for c in alias):
+                await msg.reply_text("⚠️ Alias 1–32 characters ka hona chahiye. Dobara bhejein.")
+                return
+            with db_ctx() as conn:
+                conn.execute("UPDATE profile_shield SET alias=? WHERE user_id=?", (alias, user.id))
+            context.user_data.pop("profile_alias_pending", None)
+            await msg.reply_text(f"✅ Alias set: <b>{esc(alias)}</b>\nAb apni profile picture bhejein.", parse_mode="HTML")
+            return
+        if context.user_data.get("profile_photo_pending"):
+            if not msg.photo:
+                await msg.reply_text("⚠️ Profile picture ke liye photo bhejein.")
+                return
+            with db_ctx() as conn:
+                conn.execute("UPDATE profile_shield SET photo_file_id=? WHERE user_id=?", (msg.photo[-1].file_id, user.id))
+            context.user_data.pop("profile_photo_pending", None)
+            await msg.reply_text("✅ Profile picture save ho gayi. Profile Shield active hai.")
+            return
 
     owner_id = get_owner_id()
 
@@ -4148,10 +4283,20 @@ async def on_group_message(update, context):
                                          "Sticker", msg.message_id, reason)
         return
 
-    # Photos/videos are cleanly reposted by Bhalu. Forwarded media always loses
-    # attribution and caption; ordinary uploads retain their original caption.
+    # Photos/videos are cleanly reposted by Bhalu. Non-protected senders get a
+    # direct contact link; approved Profile Shield members appear only by alias.
     is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
     clean_caption = None if is_forwarded else (msg.caption or None)
+    with db_ctx() as conn:
+        shield_row = conn.execute("SELECT status,alias FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
+        clean_caption = f"{shield_row['alias']}: {clean_caption or ''}".strip()
+    else:
+        contact_url = f"https://t.me/{user.username}" if user.username else f"tg://user?id={user.id}"
+        contact_line = f"DM sender: {contact_url}"
+        clean_caption = f"{clean_caption}\n\n{contact_line}".strip() if clean_caption else contact_line
+    if clean_caption and len(clean_caption) > 950:
+        clean_caption = clean_caption[:947] + "..."
     if msg.photo:
         photo = msg.photo[-1]
         # Delete the source only after Bhalu has reposted it successfully.
@@ -4388,6 +4533,7 @@ async def start_bot():
     app.add_handler(CallbackQueryHandler(on_setcount_callback, pattern="^setcnt:"))
     app.add_handler(CallbackQueryHandler(on_joinreq_callback, pattern="^joinreq:"))
     app.add_handler(CallbackQueryHandler(on_schedule_callback, pattern="^sched:"))
+    app.add_handler(CallbackQueryHandler(on_profile_callback, pattern="^profile:"))
 
     app.add_handler(
         MessageHandler(
