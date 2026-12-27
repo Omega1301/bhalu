@@ -5282,7 +5282,7 @@ async def start_bot():
     app.add_handler(CommandHandler("emergencyresume", cmd_emergencyresume))
 
     app.add_handler(CommandHandler("restoredb", cmd_restoredb))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, on_restore_document), group=-1)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, on_restore_document), group=-3)
     app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
