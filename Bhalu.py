@@ -1579,6 +1579,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
     )
+    # Keep only the interactive setup menu visible.
+    await safe_delete(update.message)
 
 
 
@@ -4754,15 +4756,18 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Topic mapping incomplete hai.", show_alert=True)
             return
         update_group_field(chat.id, "setup_mode", "topics")
-        await query.edit_message_text(
-            "🔒 <b>HARD LOCK COMPLETE</b>\n\n"
-            f"Pics: <code>{grp.get('pics_topic')}</code>\n"
-            f"Videos: <code>{grp.get('videos_topic')}</code>\n"
-            f"Long Videos: <code>{grp.get('long_videos_topic')}</code>\n"
-            f"Stickers: <code>{grp.get('sticker_topic')}</code>\n\n"
-            "Sorting enabled. Mapping saved; setup won't overwrite it on normal restart.",
+        # Remove the entire setup conversation after Hard Lock, then briefly
+        # show a final confirmation and auto-delete that too.
+        await safe_delete(query.message)
+        done_msg = await context.bot.send_message(
+            chat_id=chat.id,
+            text="✅ <b>Everything is set!</b>",
             parse_mode="HTML",
         )
+        async def _delete_setup_confirmation():
+            await asyncio.sleep(5)
+            await safe_delete(done_msg)
+        context.application.create_task(_delete_setup_confirmation())
     else:
         await query.edit_message_text("⚠️ Unknown Topic Manager action. /start dobara bhejein.")
 
@@ -4892,6 +4897,43 @@ async def on_group_message(update, context):
             await msg.reply_text(await format_group_stats_message(context, chat.id), parse_mode="HTML")
             return
 
+    # Photos/videos are reposted with a clickable sender name. Approved Profile
+    # Shield members are represented by their alias, never their real name.
+    is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
+    # Keep sorted media labels minimal: sender name + media type only.
+    # Original captions are intentionally not copied into sorted topics.
+    with db_ctx() as conn:
+        shield_row = conn.execute("SELECT status,alias FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+    display_name = user.full_name or user.first_name or "User"
+    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
+        display_name = shield_row["alias"]
+    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
+        token = get_or_create_shield_chat_token(user.id)
+        bot_username = context.bot.username or ""
+        sender_link = (f'<a href="https://t.me/{bot_username}?start=shieldchat_{token}">'
+                       f'{esc(display_name)}</a>') if bot_username else esc(display_name)
+    else:
+        sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
+
+    # Plain text is reposted to General with the sender label. The source is
+    # deleted only after the repost succeeds; media routing remains separate.
+    if msg.text and msg.text.strip():
+        try:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=f"{sender_link}: {esc(msg.text.strip())}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            await safe_delete(msg)
+        except Exception as e:
+            logger.exception("Failed reposting text from topic %s in %s", current_thread, chat.id)
+            await notify_sorting_failure(
+                context, chat.id, chat.title, "General", "Text",
+                msg.message_id, f"{type(e).__name__}: {e}",
+            )
+        return
+
     # Stickers always go to the dedicated Stickers topic, regardless of
     # where an admin/owner or member originally posted them.
     if msg.sticker:
@@ -4911,23 +4953,6 @@ async def on_group_message(update, context):
                                          "Sticker", msg.message_id, reason)
         return
 
-    # Photos/videos are reposted with a clickable sender name. Approved Profile
-    # Shield members are represented by their alias, never their real name.
-    is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
-    # Keep sorted media labels minimal: sender name + media type only.
-    # Original captions are intentionally not copied into sorted topics.
-    with db_ctx() as conn:
-        shield_row = conn.execute("SELECT status,alias FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
-    display_name = user.full_name or user.first_name or "User"
-    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
-        display_name = shield_row["alias"]
-    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
-        token = get_or_create_shield_chat_token(user.id)
-        bot_username = context.bot.username or ""
-        sender_link = (f'<a href="https://t.me/{bot_username}?start=shieldchat_{token}">'
-                       f'{esc(display_name)}</a>') if bot_username else esc(display_name)
-    else:
-        sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
     clean_caption = f"{sender_link}: Photo"
     if len(clean_caption) > 950:
         clean_caption = clean_caption[:947] + "..."
@@ -4999,25 +5024,6 @@ async def on_group_message(update, context):
             await notify_sorting_failure(context, chat.id, chat.title, "General",
                                          unsupported_name, msg.message_id,
                                          f"{unsupported_name} format is not supported by Bhalu sorting.")
-            return
-
-    # Plain text from any non-General topic is reposted to General.
-    # General is the default thread, so omit message_thread_id entirely.
-    # Keep the source if sending fails; delete it only after successful repost.
-    if msg.text and not no_topics_mode and current_thread not in (None, 1):
-        try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=msg.text,
-                entities=msg.entities,
-                disable_web_page_preview=True,
-            )
-            await safe_delete(msg)
-            return
-        except Exception as e:
-            logger.exception("Failed moving text from topic %s to General in %s", current_thread, chat.id)
-            await notify_sorting_failure(context, chat.id, chat.title, "General", "Text",
-                                         msg.message_id, f"{type(e).__name__}: {e}")
             return
 
     await _original_on_group_message(update, context)
