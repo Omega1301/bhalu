@@ -1286,6 +1286,7 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [_ui_btn("💬 Active Chats","ui:active")],
             [_ui_btn("📨 Chat Requests","ui:requests")],
             [_ui_btn("✉️ Start New Chat","ui:newchat")],
+            [_ui_btn("🛡 Profile Shield Setup","ui:shieldsetup")],
             [_ui_btn("⬅️ Main Menu","ui:home")]])
         await q.edit_message_text("💬 <b>BHALU CHAT BOX</b>\\nSelect an option:",parse_mode="HTML",reply_markup=kb); return
     if action=="control":
@@ -1341,6 +1342,13 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("🛡 Anonymous chat request #"+str(sid),reply_markup=kb); return
     if action=="newchat":
         await q.edit_message_text("✉️ <b>Start New Chat</b>\\nNormal private message bhejne ke liye isi DM mein message type karein. Protected member se anonymous chat ke liye unke alias par tap karein.",parse_mode="HTML",reply_markup=back_chat); return
+    if action=="shieldsetup":
+        kb=InlineKeyboardMarkup([
+            [_ui_btn("🛡 Request Profile Shield","profile:request")],
+            [_ui_btn("👤 Set / Change Alias","profile:alias")],
+            [_ui_btn("🖼 Upload Profile Picture","profile:photo")],
+            [_ui_btn("⬅️ Chat Box","ui:chat")]])
+        await q.edit_message_text("🛡 <b>PROFILE SHIELD SETUP</b>",parse_mode="HTML",reply_markup=kb); return
     if action=="member":
         if not is_owner(uid) or len(parts)!=3 or not parts[2].isdigit(): return
         await q.edit_message_text("👤 <b>Member conversation</b>\\nMember ID: <code>"+parts[2]+"</code>\\nUs member ke copied message par native Reply karke jawab dein. Har member ki mapping alag hai.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Active Chats","ui:active")]])); return
