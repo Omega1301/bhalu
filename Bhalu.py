@@ -1328,48 +1328,66 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Sirf owner ke liye.", show_alert=True)
         return
     await q.answer()
-    back_chat=InlineKeyboardMarkup([[_ui_btn("⬅️ Chat Box","ui:chat")]])
-    back_control=InlineKeyboardMarkup([[_ui_btn("⬅️ Control Centre","ui:control")]])
+    back_chat=InlineKeyboardMarkup([[_ui_btn("⬅️ Personal Chat","ui:chat")]])
+    back_control=InlineKeyboardMarkup([[_ui_btn("💬 Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]])
     if action=="home":
+        set_selected_private_chat(uid, 0)
         await show_main_menu(update,context,edit=True); return
     if action=="chat":
-        kb=InlineKeyboardMarkup([
-            [_ui_btn("📥 Incoming Messages","ui:incoming")],
-            [_ui_btn("💬 Active Chats","ui:active")],
-            [_ui_btn("📨 Chat Requests","ui:requests")],
-            [_ui_btn("✉️ Start New Chat","ui:newchat")],
-            [_ui_btn("🛡 Profile Shield Setup","ui:shieldsetup")],
-            [_ui_btn("⬅️ Main Menu","ui:home")]])
-        await q.edit_message_text("💬 <b>BHALU CHAT BOX</b>\\nSelect an option:",parse_mode="HTML",reply_markup=kb); return
+        set_selected_private_chat(uid, 0)
+        if is_owner(uid):
+            with db_ctx() as conn:
+                rows=conn.execute("SELECT user_id,display_name,username,unread_count,last_at FROM private_chat_threads ORDER BY COALESCE(last_at,'') DESC LIMIT 40").fetchall()
+                legacy=conn.execute("SELECT DISTINCT user_id FROM private_chat_map ORDER BY user_id DESC").fetchall()
+            seen={int(r["user_id"]) for r in rows}
+            kb=[]
+            for r in rows:
+                name=(r["display_name"] or "User").strip()
+                unread=int(r["unread_count"] or 0)
+                label=("🔴 " if unread else "👤 ")+name[:24]+(f" · {unread} new" if unread else "")
+                kb.append([_ui_btn(label,"ui:person:"+str(r["user_id"]))])
+            for r in legacy:
+                member_id=int(r["user_id"])
+                if member_id not in seen:
+                    kb.append([_ui_btn("👤 Member "+str(member_id),"ui:person:"+str(member_id))])
+            kb.append([_ui_btn("⬅️ Main Menu","ui:home")])
+            empty="\\n\\nAbhi koi chat nahi hai." if not rows and not legacy else ""
+            await q.edit_message_text("💬 <b>PERSONAL CHAT</b>\\nHar person ka alag chat. Naam select karke history dekho aur normally type karke message bhejo."+empty,parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
+        kb=InlineKeyboardMarkup([[_ui_btn("📨 Chat Requests","ui:requests")],[_ui_btn("🛡 Profile Shield Setup","ui:shieldsetup")],[_ui_btn("⬅️ Main Menu","ui:home")]])
+        await q.edit_message_text("💬 <b>PERSONAL CHAT</b>\\nYahan aap Bhalu ke through owner se baat kar sakte hain.",parse_mode="HTML",reply_markup=kb); return
     if action=="control":
+        set_selected_private_chat(uid, 0)
         kb=InlineKeyboardMarkup([
             [_ui_btn("👥 Group Management","ui:groups"),_ui_btn("🛡 Profile Shield","ui:shield")],
             [_ui_btn("⏱ Scheduler","ui:scheduler"),_ui_btn("🗂 Media Management","ui:media")],
             [_ui_btn("📊 Statistics","ui:stats"),_ui_btn("🔐 Settings & Protection","ui:settings")],
             [_ui_btn("💾 Backup & Restore","ui:backup")],
+            [_ui_btn("💬 Personal Chat","ui:chat")],
             [_ui_btn("⬅️ Main Menu","ui:home")]])
         await q.edit_message_text("⚙️ <b>BHALU CONTROL CENTRE</b>\\nOwner-only dashboard.",parse_mode="HTML",reply_markup=kb); return
-    if action=="incoming":
-        if is_owner(uid):
-            with db_ctx() as conn:
-                rows=conn.execute("SELECT user_id,MAX(created_at) AS last_at FROM private_chat_map GROUP BY user_id ORDER BY last_at DESC LIMIT 25").fetchall()
-            kb=[[_ui_btn("👤 Member "+str(r["user_id"]),"ui:member:"+str(r["user_id"]))] for r in rows]
-            kb.append([_ui_btn("⬅️ Chat Box","ui:chat")])
-            await q.edit_message_text("📥 <b>Incoming / recent member chats</b>",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb))
-        else:
-            await q.edit_message_text("📥 Incoming replies isi DM mein milenge. Kisi message par Telegram ka native Reply use karein.",reply_markup=back_chat)
+    if action=="incoming" or action=="active":
+        await q.edit_message_text("📥 <b>Personal Chat</b>\\nHar person ka naam wala button select karein.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("💬 Open Personal Chat","ui:chat")],[_ui_btn("⬅️ Control Centre","ui:control")]]))
         return
-    if action=="active":
-        if is_owner(uid):
-            with db_ctx() as conn:
-                normal=conn.execute("SELECT user_id,MAX(created_at) AS last_at FROM private_chat_map GROUP BY user_id ORDER BY last_at DESC LIMIT 30").fetchall()
-                shields=conn.execute("SELECT session_id,status FROM shield_chat_sessions WHERE status='active' ORDER BY session_id DESC LIMIT 30").fetchall()
-            kb=[[_ui_btn("👤 Member "+str(r["user_id"]),"ui:member:"+str(r["user_id"]))] for r in normal]
-            kb += [[_ui_btn("🛡 Shield session #"+str(r["session_id"]),"ui:shieldview:"+str(r["session_id"]))] for r in shields]
-            kb.append([_ui_btn("⬅️ Chat Box","ui:chat")])
-            await q.edit_message_text("💬 <b>Active Chats</b>\\nHar member/session ki alag entry hai.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb))
-        else:
-            await q.edit_message_text("💬 Aapki owner conversation isi DM mein rahegi. Replies ke liye native Telegram Reply use karein. Shield chats alag session mein chalti hain.",reply_markup=back_chat)
+    if action=="person" or action=="member":
+        if not is_owner(uid) or len(parts)!=3 or not parts[2].isdigit(): return
+        member_id=int(parts[2])
+        with db_ctx() as conn:
+            thread=conn.execute("SELECT display_name FROM private_chat_threads WHERE user_id=?",(member_id,)).fetchone()
+            history=conn.execute("SELECT owner_message_id FROM private_chat_map WHERE user_id=? ORDER BY created_at ASC LIMIT 30",(member_id,)).fetchall()
+        if not thread and not history:
+            await q.answer("Is person ki chat history nahi mili.",show_alert=True); return
+        name=(thread["display_name"] if thread else "") or ("Member "+str(member_id))
+        set_selected_private_chat(uid,member_id)
+        await q.edit_message_text("💬 <b>"+esc(name)+"</b>\\nID: <code>"+str(member_id)+"</code>\\n🟢 Selected chat. Ab yahin normally type karo. Slash se shuru hone wala text bhi isi person ko message jayega.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[_ui_btn("⬅️ Personal Chat","ui:chat")],[_ui_btn("⚙️ Control Centre","ui:control")]]))
+        try:
+            await context.bot.send_message(chat_id=uid,text="📜 <b>Recent conversation history · "+esc(name)+"</b>",parse_mode="HTML")
+            for item in history[-20:]:
+                try:
+                    await context.bot.copy_message(chat_id=uid,from_chat_id=uid,message_id=int(item["owner_message_id"]))
+                except TelegramError:
+                    continue
+        except TelegramError as e:
+            logger.warning("Could not display private chat history for %s: %s",member_id,e)
         return
     if action=="requests":
         with db_ctx() as conn:
