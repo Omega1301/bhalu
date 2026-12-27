@@ -3238,7 +3238,7 @@ async def on_non_admin_group_command(update, context):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not user or chat.type not in ("group", "supergroup"):
         return
-    if user.id == context.bot.id or await is_user_admin(context, chat.id, user.id):
+    if user.id == context.bot.id or is_owner(user.id) or await is_user_admin(context, chat.id, user.id):
         return
     await safe_delete(msg)
     with db_ctx() as conn:
