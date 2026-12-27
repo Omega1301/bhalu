@@ -1353,9 +1353,8 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     display_name="Member "+str(member_id)
                     try:
                         member_chat=await context.bot.get_chat(member_id)
-                        display_name=(getattr(member_chat,"first_name","") or "")+" "+(getattr(member_chat,"last_name","") or "")
-                        display_name=display_name.strip() or display_name
-                        if display_name.strip():
+                        display_name=((getattr(member_chat,"first_name","") or "")+" "+(getattr(member_chat,"last_name","") or "")).strip() or ("Member "+str(member_id))
+                        if display_name:
                             record_private_thread(member_id,member_id,display_name,getattr(member_chat,"username","") or "",unread_delta=0)
                     except TelegramError:
                         pass
@@ -1656,7 +1655,8 @@ async def on_profile_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("📥 Pending requests", callback_data="profile:inbox")],
-            [InlineKeyboardButton("👥 Protected users", callback_data="profile:users")]
+            [InlineKeyboardButton("👥 Protected users", callback_data="profile:users")],
+            [InlineKeyboardButton("💬 Personal Chat", callback_data="ui:chat")]
         ])
         await q.message.reply_text("🛡 <b>Profile Shield Control</b>", parse_mode="HTML", reply_markup=kb)
         return
@@ -1692,10 +1692,12 @@ async def on_profile_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             uid=int(row["user_id"])
             if status == "pending":
                 kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve",callback_data=f"profile:approve:{uid}"),
-                                          InlineKeyboardButton("❌ Reject",callback_data=f"profile:reject:{uid}")]])
+                                          InlineKeyboardButton("❌ Reject",callback_data=f"profile:reject:{uid}")],
+                                         [InlineKeyboardButton("💬 Personal Chat",callback_data="ui:chat")]])
                 await q.message.reply_text(f"Pending request: <code>{uid}</code>",parse_mode="HTML",reply_markup=kb)
             else:
-                kb=InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Revoke access",callback_data=f"profile:revoke:{uid}")]])
+                kb=InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Revoke access",callback_data=f"profile:revoke:{uid}")],
+                                         [InlineKeyboardButton("💬 Personal Chat",callback_data="ui:chat")]])
                 await q.message.reply_text(f"Protected user: <code>{uid}</code> | {esc(row['alias'] or 'Alias not set')}",
                                            parse_mode="HTML",reply_markup=kb)
         return
