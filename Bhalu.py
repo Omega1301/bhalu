@@ -1481,7 +1481,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     seeded = {"videos_topic": 2, "pics_topic": 48, "sticker_topic": 9481, "long_videos_topic": 59}
     grp = get_group(chat.id) or {}
     for col, topic_id in seeded.items():
-        if not grp.get(col):
+        if grp.get("setup_mode") != "topics":
             update_group_field(chat.id, col, topic_id)
     keyboard = [
         [InlineKeyboardButton("🔎 Verify Existing", callback_data="setup_verify")],
