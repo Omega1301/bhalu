@@ -3997,13 +3997,14 @@ async def on_group_message(update, context):
     # where an admin/owner or member originally posted them.
     if msg.sticker:
         sticker = msg.sticker
-        # Delete the source immediately; user explicitly accepts loss if repost fails.
-        await safe_delete(msg)
+        # Keep the source unless the repost succeeds.
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="sticker",
             unique_key=sticker.file_unique_id, file_id=sticker.file_id,
             sender_is_admin=sender_is_admin, fallback_general=True,
         )
+        if ok:
+            await safe_delete(msg)
         return
 
     # Photos/videos are cleanly reposted by Bhalu. Forwarded media always loses
@@ -4012,40 +4013,42 @@ async def on_group_message(update, context):
     clean_caption = None if is_forwarded else (msg.caption or None)
     if msg.photo:
         photo = msg.photo[-1]
-        # Source is removed before attempting the repost.
-        await safe_delete(msg)
+        # Delete the source only after Bhalu has reposted it successfully.
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="photo",
             unique_key=photo.file_unique_id, file_id=photo.file_id,
             sender_is_admin=sender_is_admin, fallback_general=True,
             caption=clean_caption,
         )
+        if ok:
+            await safe_delete(msg)
         return
     if msg.video:
         video = msg.video
         item_type = "long_video" if (video.duration or 0) > LONG_VIDEO_SECONDS else "video"
-        # Source is removed before attempting the repost.
-        await safe_delete(msg)
+        # Delete the source only after Bhalu has reposted it successfully.
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type=item_type,
             unique_key=video.file_unique_id, file_id=video.file_id,
             sender_is_admin=sender_is_admin, fallback_general=True,
             caption=clean_caption,
         )
+        if ok:
+            await safe_delete(msg)
         return
 
     # Plain text from any non-General topic is reposted to General.
-    # Delete the source immediately, then send from the in-memory message text.
+    # General is the default thread, so omit message_thread_id entirely.
+    # Keep the source if sending fails; delete it only after successful repost.
     if msg.text and current_thread not in (None, 1):
-        await safe_delete(msg)
         try:
             await context.bot.send_message(
                 chat_id=chat.id,
                 text=msg.text,
                 entities=msg.entities,
-                message_thread_id=1,
                 disable_web_page_preview=True,
             )
+            await safe_delete(msg)
             return
         except TelegramError as e:
             logger.warning("Failed moving text from topic %s to General in %s: %s", current_thread, chat.id, e)
