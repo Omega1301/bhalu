@@ -2481,7 +2481,7 @@ async def cmd_stoptransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== CORE ROUTING & ADMIN PRIORITY DEDUP (NO CAPTIONS, 3 TOPICS ONLY) ====================
-async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, file_id: str, sender_is_admin: bool, fallback_general: bool = False, caption: str = None, ) -> bool:
+async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, file_id: str, sender_is_admin: bool, fallback_general: bool = False, caption: str = None, send_as_document: bool = False, ) -> bool:
     if operations_stopped():
         return False
     chat_id = grp["chat_id"]
@@ -2533,6 +2533,9 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
             sent = await bot.send_photo(photo=file_id, **send_kwargs)
         elif item_type == "sticker":
             sent = await bot.send_sticker(sticker=file_id, **send_kwargs)
+        elif send_as_document:
+            # Telegram document file_ids must be reposted as documents, not videos.
+            sent = await bot.send_document(document=file_id, **send_kwargs)
         else:
             sent = await bot.send_video(video=file_id, **send_kwargs)
 
@@ -4639,30 +4642,43 @@ async def on_group_message(update, context):
             await notify_sorting_failure(context, chat.id, chat.title, grp.get("pics_name") or "Pics",
                                          "Photo", msg.message_id, reason)
         return
-    if msg.video:
-        video = msg.video
-        item_type = "long_video" if (video.duration or 0) > LONG_VIDEO_SECONDS else "video"
-        # Delete the source only after Bhalu has reposted it successfully.
+    # Telegram videos can arrive either as native video or as a video/* document.
+    # Native videos expose duration; document videos do not, so they go to Videos.
+    video_obj = msg.video
+    video_document = bool(
+        msg.document
+        and (getattr(msg.document, "mime_type", "") or "").lower().startswith("video/")
+    )
+    if video_obj or video_document:
+        media = video_obj if video_obj else msg.document
+        duration = getattr(media, "duration", 0) or 0
+        item_type = "long_video" if duration > LONG_VIDEO_SECONDS else "video"
+        target_topic = grp.get("long_videos_topic") if item_type == "long_video" else grp.get("videos_topic")
+        # If the item is already in its correct destination, leave it untouched.
+        if target_topic and current_thread == target_topic:
+            return
+        media_label = "Long video" if item_type == "long_video" else "Video"
+        media_caption = clean_caption.replace(": Photo", f": {media_label}")
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type=item_type,
-            unique_key=video.file_unique_id, file_id=video.file_id,
+            unique_key=media.file_unique_id, file_id=media.file_id,
             sender_is_admin=sender_is_admin, fallback_general=False,
-            caption=clean_caption,
+            caption=media_caption, send_as_document=video_document,
         )
         if ok:
             await safe_delete(msg)
         else:
             topic_name = (grp.get("long_videos_name") or "Long Videos") if item_type == "long_video" else (grp.get("videos_name") or "Videos")
-            reason = sorting_failure_reasons.pop((chat.id, item_type, video.file_unique_id), "Video could not be reposted.")
+            reason = sorting_failure_reasons.pop((chat.id, item_type, media.file_unique_id), "Video could not be reposted.")
             await notify_sorting_failure(context, chat.id, chat.title, topic_name,
-                                         "Long video" if item_type == "long_video" else "Video",
-                                         msg.message_id, reason)
+                                         media_label, msg.message_id, reason)
         return
 
     # Unsupported content types are not allowed in the group. Keep the source
     # message and report the failed routing attempt privately to the owner.
     unsupported = (
-        ("Document", msg.document), ("Animation/GIF", msg.animation),
+        ("Document", msg.document if not (msg.document and (getattr(msg.document, "mime_type", "") or "").lower().startswith("video/")) else None),
+        ("Animation/GIF", msg.animation),
         ("Audio", msg.audio), ("Voice", msg.voice),
         ("Video note", msg.video_note), ("Contact", msg.contact),
         ("Location", msg.location), ("Venue", msg.venue),
