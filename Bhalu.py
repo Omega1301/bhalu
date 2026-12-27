@@ -2223,6 +2223,7 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
             return False
         if caption:
             send_kwargs["caption"] = caption
+            send_kwargs["parse_mode"] = "HTML"
         if item_type == "photo":
             sent = await bot.send_photo(photo=file_id, **send_kwargs)
         elif item_type == "sticker":
@@ -4283,22 +4284,32 @@ async def on_group_message(update, context):
                                          "Sticker", msg.message_id, reason)
         return
 
-    # Photos/videos are cleanly reposted by Bhalu. Non-protected senders get a
-    # direct contact link; approved Profile Shield members appear only by alias.
+    # Photos/videos are reposted with a clickable sender name. Approved Profile
+    # Shield members are represented by their alias, never their real name.
     is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
-    clean_caption = None if is_forwarded else (msg.caption or None)
+    source_caption = None if is_forwarded else (msg.caption or None)
+    # Captions are allowed, but if any URL/mention/hidden link is present,
+    # drop the entire original caption while keeping the sender tag.
+    caption_entities = list(msg.caption_entities or ())
+    if all_links or any(getattr(e, "type", "") in ("url", "text_link", "mention", "text_mention")
+                        for e in caption_entities):
+        source_caption = None
     with db_ctx() as conn:
         shield_row = conn.execute("SELECT status,alias FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
+    display_name = user.full_name or user.first_name or "User"
     if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
-        clean_caption = f"{shield_row['alias']}: {clean_caption or ''}".strip()
-    else:
-        contact_url = f"https://t.me/{user.username}" if user.username else f"tg://user?id={user.id}"
-        contact_line = f"DM sender: {contact_url}"
-        clean_caption = f"{clean_caption}\n\n{contact_line}".strip() if clean_caption else contact_line
-    if clean_caption and len(clean_caption) > 950:
+        display_name = shield_row["alias"]
+    sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
+    clean_caption = f"{sender_link}: {esc(source_caption)}" if source_caption else f"{sender_link}: Photo"
+    if len(clean_caption) > 950:
         clean_caption = clean_caption[:947] + "..."
     if msg.photo:
         photo = msg.photo[-1]
+        # If the photo is already in the configured Pics topic, leave it there.
+        # Do not repost it or delete the original message.
+        pics_topic = grp.get("pics_topic")
+        if pics_topic and current_thread == pics_topic:
+            return
         # Delete the source only after Bhalu has reposted it successfully.
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="photo",
