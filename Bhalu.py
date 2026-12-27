@@ -1033,8 +1033,9 @@ async def on_setcount_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     chat = query.message.chat
     user = query.from_user
 
-    if not await is_user_admin(context, chat.id, user.id):
-        await query.answer("Sirf Admins use kar sakte hain!", show_alert=True)
+    # Personal owner fallback: survives loss of owner_id in ephemeral storage.
+    if user.id != 9191718674 and not await is_user_admin(context, chat.id, user.id):
+        await query.answer("Sirf group admins aur Bhalu owner use kar sakte hain!", show_alert=True)
         return
 
     await query.answer()
@@ -4546,6 +4547,7 @@ async def on_group_message(update, context):
     if operations_stopped():
         return
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    all_links = extract_all_links(msg, msg.text or msg.caption or "") if msg else []
     # Bhalu's own messages are the only link-whitelisted messages.
     # All human senders are moderated, including group admins and the owner.
     if not msg or not user or chat.type not in ("group", "supergroup") or user.id == context.bot.id:
