@@ -4493,32 +4493,134 @@ async def _transfer_worker(context_or_app, grp, status_msg_id, src_chat_id, star
         active_transfers.pop(target, None)
 
 
-async def on_setup_callback(update, context):
+async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    chat, user = query.message.chat, query.from_user
-    if not await is_user_admin(context, chat.id, user.id):
-        await query.answer('Sirf admins use kar sakte hain!', show_alert=True)
-        return
-    await query.answer()
-    ensure_group(chat.id, chat.title or 'Unnamed')
-    choice = query.data
-    if choice == 'setup_existing':
-        update_group_field(chat.id, 'setup_mode', 'existing')
-        await query.edit_message_text(
-            '📂 Existing topics selected! Pics mein /setpics, Videos mein /setvideos, Long Videos mein /setlongvideos, aur Stickers mein /setstickers bhejein.',
-            parse_mode='HTML')
-    elif choice == 'setup_create':
-        if not getattr(chat, 'is_forum', False):
-            await query.edit_message_text('⚠️ Pehle group settings mein Topics (Forum) ON karein.', parse_mode='HTML')
-            return
-        awaiting_input[(chat.id, user.id)] = {'mode':'create_topics'}
-        await query.edit_message_text(
-            '✍️ Chaar topic names bhejein — har naam alag line par:\n1. Pics topic\n2. Videos topic\n3. Long Videos topic\n4. Stickers topic\n\nExample:\nPhotos\nClips\nLong Clips\nStickers',
-            parse_mode='HTML')
-    elif choice == 'setup_skip':
-        update_group_field(chat.id, 'setup_mode', 'skip')
-        await query.edit_message_text('⏭ Topic setup skip kar diya. Media mapping set hone tak media General mein jayega.', parse_mode='HTML')
+    chat = query.message.chat
+    user = query.from_user
+    choice = query.data or ""
 
+    # Owner bypass is explicit; all other users must be group admins.
+    if user.id != 9191718674 and not await is_user_admin(context, chat.id, user.id):
+        await query.answer("Sirf Admins use kar sakte hain!", show_alert=True)
+        logger.warning("TOPIC SETUP DENIED | chat_id=%s | user_id=%s | data=%s", chat.id, user.id, choice)
+        return
+
+    await query.answer()
+    logger.info("TOPIC SETUP CALLBACK | chat_id=%s | user_id=%s | data=%s", chat.id, user.id, choice)
+    ensure_group(chat.id, chat.title or "Unnamed")
+
+    if choice == "setup_verify":
+        grp = get_group(chat.id) or {}
+        topic_map = [
+            ("Pics", "pics_topic", 48),
+            ("Videos", "videos_topic", 2),
+            ("Long Videos", "long_videos_topic", 59),
+            ("Stickers", "sticker_topic", 9481),
+        ]
+        checked, failures = [], []
+        for label, column, default_id in topic_map:
+            topic_id = int(grp.get(column) or default_id)
+            try:
+                test_msg = await context.bot.send_message(
+                    chat_id=chat.id, message_thread_id=topic_id,
+                    text=f"🔎 Bhalu verification: <b>{label}</b> topic (ID <code>{topic_id}</code>)",
+                    parse_mode="HTML",
+                )
+                checked.append((label, column, topic_id))
+                try:
+                    await test_msg.delete()
+                except TelegramError:
+                    pass
+            except TelegramError as e:
+                failures.append(f"❌ {label} (ID {topic_id}): {esc(e)}")
+
+        if failures:
+            update_group_field(chat.id, "setup_mode", "pending")
+            await query.edit_message_text(
+                "⚠️ <b>Verification incomplete</b>\n" + "\n".join(failures) +
+                "\n\nIDs verify hone ke baad hi Hard Lock hoga.",
+                parse_mode="HTML",
+            )
+            return
+
+        for label, column, topic_id in checked:
+            update_group_field(chat.id, column, topic_id)
+        update_group_field(chat.id, "setup_mode", "verify_pending")
+        await query.edit_message_text(
+            "✅ <b>Chaaron existing topics verified!</b>\n\n" +
+            "\n".join(f"• {label}: <code>{topic_id}</code>" for label, _, topic_id in checked) +
+            "\n\nMapping lock karne ke liye button dabao.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 Hard Lock", callback_data="setup_hardlock")]]),
+            parse_mode="HTML",
+        )
+
+    elif choice == "setup_create":
+        if not getattr(chat, "is_forum", False):
+            await query.edit_message_text(
+                "⚠️ Is group me <b>Topics (Forum)</b> enable nahi hain!\n"
+                "Pehle Group Settings → Edit → <b>Topics</b> ON karein, phir <code>/start</code> chalayein.",
+                parse_mode="HTML",
+            )
+            return
+
+        topics_to_create = [
+            ("pics_topic", "pics_name", "Pics"),
+            ("videos_topic", "videos_name", "Videos"),
+            ("long_videos_topic", "long_videos_name", "Long Videos"),
+            ("sticker_topic", "sticker_name", "Stickers"),
+        ]
+        created, failures = [], []
+        for col_id, col_name, title in topics_to_create:
+            try:
+                topic = await context.bot.create_forum_topic(chat_id=chat.id, name=title)
+                update_group_field(chat.id, col_id, topic.message_thread_id)
+                update_group_field(chat.id, col_name, title)
+                created.append(f"✅ <b>{title}</b>: <code>{topic.message_thread_id}</code>")
+            except TelegramError as e:
+                failures.append(f"❌ <b>{title}</b>: {esc(e)}")
+
+        if failures:
+            update_group_field(chat.id, "setup_mode", "pending")
+            await query.edit_message_text(
+                "⚠️ <b>Topic creation incomplete</b>\n" + "\n".join(created + failures) +
+                "\n\nFix permissions and run Create New again.",
+                parse_mode="HTML",
+            )
+            return
+
+        update_group_field(chat.id, "setup_mode", "topics")
+        await query.edit_message_text(
+            "🔒 <b>Four topics created and mappings saved!</b>\n\n" + "\n".join(created),
+            parse_mode="HTML",
+        )
+
+    elif choice == "setup_skip":
+        update_group_field(chat.id, "setup_mode", "skip")
+        await query.edit_message_text(
+            "🚫 <b>No Topics mode active!</b>\n"
+            "Media sorting aur topic routing band hain. Saara content General mein rahega.\n"
+            "Bhalu ki moderation, Shield, DM aur baaki features active rahenge.",
+            parse_mode="HTML",
+        )
+
+    elif choice == "setup_hardlock":
+        grp = get_group(chat.id) or {}
+        required = ("pics_topic", "videos_topic", "long_videos_topic", "sticker_topic")
+        if any(not grp.get(col) for col in required):
+            await query.answer("Topic mapping incomplete hai.", show_alert=True)
+            return
+        update_group_field(chat.id, "setup_mode", "topics")
+        await query.edit_message_text(
+            "🔒 <b>HARD LOCK COMPLETE</b>\n\n"
+            f"Pics: <code>{grp.get('pics_topic')}</code>\n"
+            f"Videos: <code>{grp.get('videos_topic')}</code>\n"
+            f"Long Videos: <code>{grp.get('long_videos_topic')}</code>\n"
+            f"Stickers: <code>{grp.get('sticker_topic')}</code>\n\n"
+            "Sorting enabled. Mapping saved; setup won't overwrite it on normal restart.",
+            parse_mode="HTML",
+        )
+    else:
+        await query.edit_message_text("⚠️ Unknown Topic Manager action. /start dobara bhejein.")
 
 async def cmd_setcount(update, context):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
