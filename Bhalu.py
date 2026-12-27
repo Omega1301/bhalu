@@ -4138,7 +4138,7 @@ async def on_group_message(update, context):
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="sticker",
             unique_key=sticker.file_unique_id, file_id=sticker.file_id,
-            sender_is_admin=sender_is_admin, fallback_general=True,
+            sender_is_admin=sender_is_admin, fallback_general=False,
         )
         if ok:
             await safe_delete(msg)
@@ -4158,7 +4158,7 @@ async def on_group_message(update, context):
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type="photo",
             unique_key=photo.file_unique_id, file_id=photo.file_id,
-            sender_is_admin=sender_is_admin, fallback_general=True,
+            sender_is_admin=sender_is_admin, fallback_general=False,
             caption=clean_caption,
         )
         if ok:
@@ -4175,7 +4175,7 @@ async def on_group_message(update, context):
         ok = await route_media_item(
             bot=context.bot, grp=grp, item_type=item_type,
             unique_key=video.file_unique_id, file_id=video.file_id,
-            sender_is_admin=sender_is_admin, fallback_general=True,
+            sender_is_admin=sender_is_admin, fallback_general=False,
             caption=clean_caption,
         )
         if ok:
@@ -4354,7 +4354,7 @@ async def start_bot():
     app.add_handler(CommandHandler("setwelcome", cmd_setwelcome))
     app.add_handler(CommandHandler("setexit", cmd_setexit))
 
-    app.add_handler(CommandHandler("setpics", cmd_setpics))
+    app.add_handler(CommandHandler(["setpic", "setpics"], cmd_setpics))
     app.add_handler(CommandHandler("setvideos", cmd_setvideos))
     app.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
     app.add_handler(CommandHandler("setstickers", cmd_setstickers))
