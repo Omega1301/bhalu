@@ -1350,7 +1350,16 @@ async def on_dm_ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for r in legacy:
                 member_id=int(r["user_id"])
                 if member_id not in seen:
-                    kb.append([_ui_btn("👤 Member "+str(member_id),"ui:person:"+str(member_id))])
+                    display_name="Member "+str(member_id)
+                    try:
+                        member_chat=await context.bot.get_chat(member_id)
+                        display_name=(getattr(member_chat,"first_name","") or "")+" "+(getattr(member_chat,"last_name","") or "")
+                        display_name=display_name.strip() or display_name
+                        if display_name.strip():
+                            record_private_thread(member_id,member_id,display_name,getattr(member_chat,"username","") or "",unread_delta=0)
+                    except TelegramError:
+                        pass
+                    kb.append([_ui_btn("👤 "+display_name[:30],"ui:person:"+str(member_id))])
             kb.append([_ui_btn("⬅️ Main Menu","ui:home")])
             empty="\\n\\nAbhi koi chat nahi hai." if not rows and not legacy else ""
             await q.edit_message_text("💬 <b>PERSONAL CHAT</b>\\nHar person ka alag chat. Naam select karke history dekho aur normally type karke message bhejo."+empty,parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb)); return
