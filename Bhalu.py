@@ -4020,8 +4020,6 @@ async def on_group_message(update, context):
             sender_is_admin=sender_is_admin, fallback_general=True,
             caption=clean_caption,
         )
-        if ok:
-            await safe_delete(msg)
         return
     if msg.video:
         video = msg.video
@@ -4036,30 +4034,18 @@ async def on_group_message(update, context):
         )
         return
 
-    # Every plain text message in any non-General topic moves to General,
-    # not just replies. Copy first, then delete original only on success.
+    # Plain text from any non-General topic is reposted to General.
+    # Delete the source immediately, then send from the in-memory message text.
     if msg.text and current_thread not in (None, 1):
-        # Delete first, then move the text to General. Failed copies are intentionally lost.
         await safe_delete(msg)
         try:
-            kwargs = {
-                "chat_id": chat.id, "from_chat_id": chat.id,
-                "message_id": msg.message_id, "message_thread_id": 1,
-            }
-            copied_reply_id = None
-            if msg.reply_to_message:
-                try:
-                    copied = await context.bot.copy_message(
-                        chat_id=chat.id, from_chat_id=chat.id,
-                        message_id=msg.reply_to_message.message_id,
-                        message_thread_id=1,
-                    )
-                    copied_reply_id = getattr(copied, "message_id", None)
-                except TelegramError as e:
-                    logger.info("Could not copy reply context to General: %s", e)
-            if copied_reply_id:
-                kwargs["reply_to_message_id"] = copied_reply_id
-            await context.bot.copy_message(**kwargs)
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=msg.text,
+                entities=msg.entities,
+                message_thread_id=1,
+                disable_web_page_preview=True,
+            )
             return
         except TelegramError as e:
             logger.warning("Failed moving text from topic %s to General in %s: %s", current_thread, chat.id, e)
