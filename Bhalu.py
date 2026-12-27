@@ -149,6 +149,7 @@ def init_db():
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_map ( owner_message_id INTEGER, user_message_id INTEGER, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, created_at TEXT, UNIQUE(owner_message_id), UNIQUE(user_message_id) ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_threads ( user_id INTEGER PRIMARY KEY, user_chat_id INTEGER NOT NULL, display_name TEXT DEFAULT 'User', username TEXT DEFAULT '', last_at TEXT, unread_count INTEGER DEFAULT 0 ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_messages ( id INTEGER PRIMARY KEY AUTOINCREMENT, owner_message_id INTEGER NOT NULL UNIQUE, user_message_id INTEGER NOT NULL, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, direction TEXT NOT NULL, created_at TEXT NOT NULL ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS private_chat_state ( owner_id INTEGER PRIMARY KEY, selected_user_id INTEGER DEFAULT 0 ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield ( user_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', alias TEXT DEFAULT '', photo_file_id TEXT DEFAULT '', requested_at TEXT, approved_at TEXT ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS profile_shield_requests ( user_id INTEGER PRIMARY KEY, requested_at TEXT NOT NULL ) """)
@@ -3263,6 +3264,34 @@ async def auto_db_backup_loop(app: Application):
         await asyncio.sleep(900)
 
 
+async def owner_selected_chat_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner typing in a selected chat is forwarded as a message, including /commands."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or not is_owner(user.id):
+        return
+    selected_id = get_selected_private_chat(user.id)
+    if not selected_id:
+        return
+    try:
+        copied = await context.bot.copy_message(chat_id=selected_id, from_chat_id=msg.chat_id, message_id=msg.message_id)
+        now = datetime.now(timezone.utc).isoformat()
+        with db_ctx() as conn:
+            conn.execute(
+                "INSERT INTO private_chat_messages(owner_message_id,user_message_id,user_id,user_chat_id,direction,created_at) VALUES(?,?,?,?,?,?)",
+                (msg.message_id, copied.message_id, selected_id, selected_id, "outgoing", now),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO private_chat_map(owner_message_id,user_message_id,user_id,user_chat_id,created_at) VALUES(?,?,?,?,?)",
+                (msg.message_id, copied.message_id, selected_id, selected_id, now),
+            )
+        record_private_thread(selected_id, selected_id, unread_delta=0)
+    except TelegramError as e:
+        logger.warning("Selected personal chat delivery failed for %s: %s", selected_id, e)
+        await msg.reply_text("⚠️ Is person ko message deliver nahi hua. Ho sakta hai unhone Bhalu ko block kiya ho.")
+    raise ApplicationHandlerStop
+
+
 # ==================== NON-ADMIN COMMAND BLOCKER & PRIVATE DM HANDLER ====================
 async def on_non_admin_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -5051,6 +5080,7 @@ async def start_bot():
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(MessageHandler(filters.ALL, emergency_operation_gate), group=-2)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE, owner_selected_chat_gate), group=-1)
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_chat_join_request))
