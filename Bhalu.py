@@ -2669,10 +2669,16 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
     if target_topic:
         send_kwargs["message_thread_id"] = target_topic
 
+    attribution_msg = None
     try:
         if operations_stopped():
             return False
-        if caption:
+        if caption and item_type == "sticker":
+            label_kwargs = {"chat_id": chat_id, "text": caption, "parse_mode": "HTML"}
+            if target_topic:
+                label_kwargs["message_thread_id"] = target_topic
+            attribution_msg = await bot.send_message(**label_kwargs)
+        elif caption:
             send_kwargs["caption"] = caption
             send_kwargs["parse_mode"] = "HTML"
         if item_type == "photo":
@@ -2693,6 +2699,11 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
         if not replaced_existing and stat_col:
             increment_stat(chat_id, stat_col)
     except Exception as e:
+        if attribution_msg:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=attribution_msg.message_id)
+            except TelegramError:
+                pass
         sorting_failure_reasons[(chat_id, item_type, unique_key)] = f"{type(e).__name__}: {e}"
         logger.exception("Failed sending %s in group %s", item_type, chat_id)
         try:
@@ -4890,6 +4901,7 @@ async def on_group_message(update, context):
             bot=context.bot, grp=grp, item_type="sticker",
             unique_key=sticker.file_unique_id, file_id=sticker.file_id,
             sender_is_admin=sender_is_admin, fallback_general=False,
+            caption=sender_link + ": Sticker",
         )
         if ok:
             await safe_delete(msg)
@@ -4902,13 +4914,8 @@ async def on_group_message(update, context):
     # Photos/videos are reposted with a clickable sender name. Approved Profile
     # Shield members are represented by their alias, never their real name.
     is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
-    source_caption = None if is_forwarded else (msg.caption or None)
-    # Captions are allowed, but if any URL/mention/hidden link is present,
-    # drop the entire original caption while keeping the sender tag.
-    caption_entities = list(msg.caption_entities or ())
-    if all_links or any(getattr(e, "type", "") in ("url", "text_link", "mention", "text_mention")
-                        for e in caption_entities):
-        source_caption = None
+    # Keep sorted media labels minimal: sender name + media type only.
+    # Original captions are intentionally not copied into sorted topics.
     with db_ctx() as conn:
         shield_row = conn.execute("SELECT status,alias FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
     display_name = user.full_name or user.first_name or "User"
@@ -4921,7 +4928,7 @@ async def on_group_message(update, context):
                        f'{esc(display_name)}</a>') if bot_username else esc(display_name)
     else:
         sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
-    clean_caption = f"{sender_link}: {esc(source_caption)}" if source_caption else f"{sender_link}: Photo"
+    clean_caption = f"{sender_link}: Photo"
     if len(clean_caption) > 950:
         clean_caption = clean_caption[:947] + "..."
     if msg.photo:
