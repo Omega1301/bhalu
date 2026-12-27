@@ -154,6 +154,8 @@ def init_db():
         _add_column_if_missing(cur, "groups", "exit_text TEXT DEFAULT ''")
         _add_column_if_missing(cur, "groups", "last_stats_media_total INTEGER DEFAULT 0")
         _add_column_if_missing(cur, "groups", "last_stats_sent_at INTEGER DEFAULT 0")
+        _add_column_if_missing(cur, "groups", "sticker_topic INTEGER")
+        _add_column_if_missing(cur, "groups", "sticker_name TEXT DEFAULT 'Stickers'")
         cur.execute("UPDATE groups SET is_active = 1 WHERE is_active IS NULL")
 
         # Channels are stored separately: channels do not have forum topics or member moderation.
@@ -298,8 +300,8 @@ def get_group(chat_id: int):
 def update_group_field(chat_id: int, field: str, value):
     allowed_fields = {
         "title", "locked_title", "setup_mode", "added_by", "joined_at",
-        "pics_topic", "videos_topic", "long_videos_topic", "links_topic", "captions_topic",
-        "pics_name", "videos_name", "long_videos_name", "links_name", "captions_name",
+        "pics_topic", "videos_topic", "long_videos_topic", "links_topic", "captions_topic", "sticker_topic",
+        "pics_name", "videos_name", "long_videos_name", "links_name", "captions_name", "sticker_name",
         "stats_pics", "stats_videos", "stats_long", "stats_links", "stats_captions",
         "is_active", "rules_text", "welcome_text", "exit_text",
         "last_stats_media_total", "last_stats_sent_at",
@@ -787,6 +789,7 @@ HELP_SECTIONS = {
         "• <code>/setpics</code> — Pics topic set karne ke liye (topic ke andar)\n"
         "• <code>/setvideos</code> — Videos topic set karne ke liye\n"
         "• <code>/setlongvideos</code> — Long Videos (&gt;20 min) topic set karne ke liye\n"
+        "• <code>/setstickers</code> — Stickers topic set karne ke liye\n"
         "• <code>/setlinks</code> — Links topic set karne ke liye (optional)\n"
         "• <code>/lockname Naya Naam</code> — Group ya topic ka naam update &amp; lock karne ke liye\n"
         "• <code>/id</code> — Chat aur Topic ID dekhne ke liye"
@@ -800,7 +803,7 @@ HELP_SECTIONS = {
     ),
     "sorting": (
         "🗂️ <b>Media Sorting &amp; Stats</b>\n\n"
-        "• Group me bheji gayi Photos, Videos, aur Long Videos (&gt;20 min) automatically apne locked topics me sort hoti hain.\n"
+        "• Photos, Videos, Long Videos (&gt;20 min), aur Stickers automatically apne locked topics me sort hote hain.\n"
         "• Captions auto-remove ho jaate hain aur duplicate media filter hota hai (Admin priority ke saath).\n"
         "• <code>@Bhalu Hi</code> — Group media stats dekhein.\n"
         "• <code>/setcount PICS VIDEOS LONG</code> — Teen historical counts ek saath set karein."
@@ -1158,7 +1161,8 @@ async def on_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Ab apne har topic ke andar jaakar ye commands bhejein:\n"
             "• <code>/setpics</code> — Pics topic me\n"
             "• <code>/setvideos</code> — Videos topic me\n"
-            "• <code>/setlongvideos</code> — Long Videos (&gt;20m) topic me",
+            "• <code>/setlongvideos</code> — Long Videos (&gt;20m) topic me\n"
+            "• <code>/setstickers</code> — Stickers topic me",
             parse_mode="HTML",
         )
 
@@ -1242,6 +1246,10 @@ async def cmd_setlongvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await set_topic_handler(update, context, "long_videos_topic", "long_videos_name", "Long Videos")
 
 
+async def cmd_setstickers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_topic_handler(update, context, "sticker_topic", "sticker_name", "Stickers")
+
+
 async def cmd_setlinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await set_topic_handler(update, context, "links_topic", "links_name", "Links")
 
@@ -1270,6 +1278,7 @@ async def cmd_lockname(update: Update, context: ContextTypes.DEFAULT_TYPE):
             grp.get("pics_topic"): "pics_name",
             grp.get("videos_topic"): "videos_name",
             grp.get("long_videos_topic"): "long_videos_name",
+            grp.get("sticker_topic"): "sticker_name",
         }
         col = topic_map.get(thread_id)
         if not col:
@@ -1992,6 +2001,9 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
     if item_type == "photo":
         target_topic = grp.get("pics_topic")
         stat_col = "stats_pics"
+    elif item_type == "sticker":
+        target_topic = grp.get("sticker_topic")
+        stat_col = None
     elif item_type == "long_video":
         target_topic = grp.get("long_videos_topic") or grp.get("videos_topic")
         stat_col = "stats_long"
@@ -2030,6 +2042,8 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
             send_kwargs["caption"] = caption
         if item_type == "photo":
             sent = await bot.send_photo(photo=file_id, **send_kwargs)
+        elif item_type == "sticker":
+            sent = await bot.send_sticker(sticker=file_id, **send_kwargs)
         else:
             sent = await bot.send_video(video=file_id, **send_kwargs)
 
@@ -2038,7 +2052,7 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
                 """ INSERT INTO media_items (chat_id, item_type, unique_key, topic_id, posted_msg_id, is_admin) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id, item_type, unique_key) DO UPDATE SET posted_msg_id = excluded.posted_msg_id, is_admin = excluded.is_admin """,
                 (chat_id, item_type, unique_key, target_topic or 0, sent.message_id, 1 if sender_is_admin else 0),
             )
-        if not replaced_existing:
+        if not replaced_existing and stat_col:
             increment_stat(chat_id, stat_col)
     except TelegramError as e:
         logger.warning(f"Failed sending {item_type} in {chat_id}: {e}")
@@ -3837,7 +3851,7 @@ async def on_setup_callback(update, context):
     if choice == 'setup_existing':
         update_group_field(chat.id, 'setup_mode', 'existing')
         await query.edit_message_text(
-            '📂 Existing topics selected! Ab Pics topic mein /setpics, Videos topic mein /setvideos, aur Long Videos topic mein /setlongvideos bhejein.',
+            '📂 Existing topics selected! Pics mein /setpics, Videos mein /setvideos, Long Videos mein /setlongvideos, aur Stickers mein /setstickers bhejein.',
             parse_mode='HTML')
     elif choice == 'setup_create':
         if not getattr(chat, 'is_forum', False):
@@ -3845,7 +3859,7 @@ async def on_setup_callback(update, context):
             return
         awaiting_input[(chat.id, user.id)] = {'mode':'create_topics'}
         await query.edit_message_text(
-            '✍️ Teen topic names bhejein — har naam alag line par:\n1. Pics topic\n2. Videos topic\n3. Long Videos topic\n\nExample:\nPhotos\nClips\nLong Clips',
+            '✍️ Chaar topic names bhejein — har naam alag line par:\n1. Pics topic\n2. Videos topic\n3. Long Videos topic\n4. Stickers topic\n\nExample:\nPhotos\nClips\nLong Clips\nStickers',
             parse_mode='HTML')
     elif choice == 'setup_skip':
         update_group_field(chat.id, 'setup_mode', 'skip')
@@ -3888,10 +3902,10 @@ async def on_group_message(update, context):
     pending_setup = awaiting_input.get((chat.id, user.id))
     if pending_setup and pending_setup.get("mode") == "create_topics" and msg.text and await is_user_admin(context, chat.id, user.id):
         names = [x.strip() for x in msg.text.splitlines() if x.strip()]
-        if len(names) != 3 or any(len(x) > 128 for x in names):
-            await msg.reply_text("⚠️ Teen topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.")
+        if len(names) != 4 or any(len(x) > 128 for x in names):
+            await msg.reply_text("⚠️ Chaar topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.")
             return
-        labels = [("pics_topic", "pics_name"), ("videos_topic", "videos_name"), ("long_videos_topic", "long_videos_name")]
+        labels = [("pics_topic", "pics_name"), ("videos_topic", "videos_name"), ("long_videos_topic", "long_videos_name"), ("sticker_topic", "sticker_name")]
         made = []
         try:
             for name, (id_col, name_col) in zip(names, labels):
@@ -3968,6 +3982,19 @@ async def on_group_message(update, context):
         if tagged_bot and re.search(r"\bhi\b", lowered):
             await msg.reply_text(await format_group_stats_message(context, chat.id), parse_mode="HTML")
             return
+
+    # Stickers always go to the dedicated Stickers topic, regardless of
+    # where an admin/owner or member originally posted them.
+    if msg.sticker:
+        sticker = msg.sticker
+        ok = await route_media_item(
+            bot=context.bot, grp=grp, item_type="sticker",
+            unique_key=sticker.file_unique_id, file_id=sticker.file_id,
+            sender_is_admin=sender_is_admin, fallback_general=True,
+        )
+        if ok:
+            await safe_delete(msg)
+        return
 
     # Photos/videos are cleanly reposted by Bhalu. Forwarded media always loses
     # attribution and caption; ordinary uploads retain their original caption.
@@ -4158,6 +4185,7 @@ async def start_bot():
     app.add_handler(CommandHandler("setpics", cmd_setpics))
     app.add_handler(CommandHandler("setvideos", cmd_setvideos))
     app.add_handler(CommandHandler("setlongvideos", cmd_setlongvideos))
+    app.add_handler(CommandHandler("setstickers", cmd_setstickers))
     app.add_handler(CommandHandler("setlinks", cmd_setlinks))
 
     app.add_handler(CommandHandler("setcount", cmd_setcount))
