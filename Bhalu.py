@@ -183,6 +183,10 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS active_transfer_jobs ( target_chat_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER, current_msg_id INTEGER, transferred INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, status_msg_id INTEGER DEFAULT 0, running INTEGER DEFAULT 1 ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS join_requests ( chat_id INTEGER, user_id INTEGER, created_at TEXT, PRIMARY KEY (chat_id, user_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS known_group_members (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, display_name TEXT DEFAULT '', username TEXT DEFAULT '', first_seen TEXT, last_seen TEXT, PRIMARY KEY(chat_id,user_id)) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS removed_group_members (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, display_name TEXT DEFAULT '', username TEXT DEFAULT '', removed_at TEXT, PRIMARY KEY(chat_id,user_id)) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS tracked_text_messages (chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL DEFAULT 0, message_id INTEGER NOT NULL, user_id INTEGER, created_at TEXT, PRIMARY KEY(chat_id,message_id)) """)
+
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS user_schedule_groups ( user_id INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, chat_id) ) """)
 
@@ -4199,6 +4203,91 @@ async def cmd_unban(update, context):
         await msg.reply_text(f'Unban nahi ho paya: {esc(e)}', parse_mode='HTML')
 
 
+
+async def cmd_removeall(update, context):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
+        return
+    await safe_delete(msg)
+    with db_ctx() as conn:
+        rows = conn.execute("SELECT user_id,display_name,username FROM known_group_members WHERE chat_id=?", (chat.id,)).fetchall()
+    kicked = skipped = 0
+    for row in rows:
+        uid = int(row["user_id"])
+        if uid in (user.id, context.bot.id):
+            skipped += 1
+            continue
+        try:
+            member = await context.bot.get_chat_member(chat.id, uid)
+            if member.status in ("left", "kicked"):
+                continue
+            if member.status in ("administrator", "creator"):
+                skipped += 1
+                continue
+            await context.bot.ban_chat_member(chat_id=chat.id, user_id=uid)
+            await context.bot.unban_chat_member(chat_id=chat.id, user_id=uid, only_if_banned=True)
+            with db_ctx() as conn:
+                conn.execute(
+                    """INSERT INTO removed_group_members(chat_id,user_id,display_name,username,removed_at)
+                       VALUES(?,?,?,?,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                       display_name=excluded.display_name, username=excluded.username, removed_at=excluded.removed_at""",
+                    (chat.id, uid, row["display_name"] or "", row["username"] or "", datetime.now(timezone.utc).isoformat()),
+                )
+            kicked += 1
+        except TelegramError as e:
+            skipped += 1
+            logger.warning("REMOVE ALL failed chat=%s user=%s: %s", chat.id, uid, e)
+    await context.bot.send_message(
+        chat_id=chat.id,
+        text=(f"🧹 <b>Remove All finished</b>\\n✅ Removed: <b>{kicked}</b>\\n⏭️ Skipped/failed: <b>{skipped}</b>\\n📋 Known users checked: <b>{len(rows)}</b>\\n\\n"
+              f"Note: Bhalu can only remove users it has previously seen. Admins are protected.\\nUse /removedlist to view removed users."),
+        parse_mode="HTML",
+    )
+
+
+async def cmd_removedlist(update, context):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
+        return
+    await safe_delete(msg)
+    with db_ctx() as conn:
+        rows = conn.execute("SELECT user_id,display_name,username FROM removed_group_members WHERE chat_id=? ORDER BY removed_at DESC LIMIT 100", (chat.id,)).fetchall()
+    if not rows:
+        await context.bot.send_message(chat.id, "📋 Is group ki removed-member list abhi khaali hai.")
+        return
+    lines = ["📋 <b>Removed Members (latest 100)</b>"]
+    for row in rows:
+        label = esc(row["display_name"] or "Unknown")
+        handle = f" @{esc(row['username'])}" if row["username"] else ""
+        lines.append(f"• {label}{handle} | <code>{row['user_id']}</code>")
+    await context.bot.send_message(chat.id, "\\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_removetext(update, context):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
+        return
+    topic_id = int(msg.message_thread_id or 0)
+    await safe_delete(msg)
+    with db_ctx() as conn:
+        rows = conn.execute("SELECT message_id FROM tracked_text_messages WHERE chat_id=? AND topic_id=? ORDER BY message_id", (chat.id, topic_id)).fetchall()
+    deleted = 0
+    for row in rows:
+        try:
+            await context.bot.delete_message(chat_id=chat.id, message_id=int(row["message_id"]))
+            deleted += 1
+        except TelegramError:
+            pass
+    with db_ctx() as conn:
+        conn.execute("DELETE FROM tracked_text_messages WHERE chat_id=? AND topic_id=?", (chat.id, topic_id))
+    await context.bot.send_message(
+        chat_id=chat.id, message_thread_id=topic_id if topic_id else None,
+        text=(f"🧹 Is topic mein track kiye gaye <b>{deleted}</b> text messages delete hue.\\n"
+              f"Purane/untracked messages Telegram API se scan nahi ho sakte."),
+        parse_mode="HTML",
+    )
+
+
 async def cmd_silent(update, context):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if chat.type not in ('group', 'supergroup') or not await is_user_admin(context, chat.id, user.id):
@@ -4911,6 +5000,26 @@ async def on_group_message(update, context):
         return
 
     ensure_group(chat.id, chat.title or "Unnamed", f"Auto-registered (seen user ID: {user.id})")
+    # Best-effort roster: Telegram Bot API does not expose a full member-list endpoint.
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with db_ctx() as conn:
+        conn.execute(
+            """INSERT INTO known_group_members(chat_id,user_id,display_name,username,first_seen,last_seen)
+               VALUES(?,?,?,?,?,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET
+               display_name=excluded.display_name, username=excluded.username, last_seen=excluded.last_seen""",
+            (chat.id, user.id, user.full_name or user.first_name or "", user.username or "", now_iso, now_iso),
+        )
+        if msg.text and msg.text.strip() and not msg.text.lstrip().startswith("/"):
+            conn.execute(
+                "INSERT OR IGNORE INTO tracked_text_messages(chat_id,topic_id,message_id,user_id,created_at) VALUES(?,?,?,?,?)",
+                (chat.id, int(msg.message_thread_id or 0), msg.message_id, user.id, now_iso),
+            )
+        conn.execute(
+            """DELETE FROM tracked_text_messages WHERE chat_id=? AND message_id NOT IN
+               (SELECT message_id FROM tracked_text_messages WHERE chat_id=? ORDER BY message_id DESC LIMIT 5000)""",
+            (chat.id, chat.id),
+        )
+
     pending_setup = awaiting_input.get((chat.id, user.id))
     if pending_setup and pending_setup.get("mode") == "create_topics" and msg.text and await is_user_admin(context, chat.id, user.id):
         names = [x.strip() for x in msg.text.splitlines() if x.strip()]
@@ -5295,6 +5404,9 @@ async def start_bot():
     app.add_handler(CommandHandler("del", cmd_del))
     app.add_handler(CommandHandler("warn", cmd_warn))
     app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("removeall", cmd_removeall))
+    app.add_handler(CommandHandler("removedlist", cmd_removedlist))
+    app.add_handler(CommandHandler("removetext", cmd_removetext))
     app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(CommandHandler("silent", cmd_silent))
     app.add_handler(CommandHandler("groups", cmd_groups))
