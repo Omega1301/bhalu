@@ -4992,6 +4992,47 @@ async def on_group_message(update, context):
     grp = get_group(chat.id) or {}
     current_thread = msg.message_thread_id
 
+    # STRICT TOPIC CONTENT POLICY:
+    # General accepts text only. Each media topic accepts only its own media type.
+    # Wrong content is deleted, never silently moved into another topic.
+    general_thread = current_thread in (None, 1)
+    video_obj = msg.video
+    video_document = bool(
+        msg.document
+        and (getattr(msg.document, "mime_type", "") or "").lower().startswith("video/")
+    )
+    if msg.photo:
+        incoming_kind = "photo"
+    elif msg.sticker:
+        incoming_kind = "sticker"
+    elif video_obj or video_document:
+        media_for_duration = video_obj if video_obj else msg.document
+        incoming_kind = "long_video" if (getattr(media_for_duration, "duration", 0) or 0) > LONG_VIDEO_SECONDS else "video"
+    elif msg.text and msg.text.strip():
+        incoming_kind = "text"
+    else:
+        incoming_kind = "unsupported"
+
+    allowed_topic_by_kind = {
+        "photo": grp.get("pics_topic"),
+        "video": grp.get("videos_topic"),
+        "long_video": grp.get("long_videos_topic"),
+        "sticker": grp.get("sticker_topic"),
+    }
+
+    if general_thread:
+        if incoming_kind != "text":
+            await safe_delete(msg)
+            return
+    else:
+        matching_topic = allowed_topic_by_kind.get(incoming_kind)
+        if not matching_topic or current_thread != matching_topic:
+            await safe_delete(msg)
+            return
+        # Correctly placed media remains untouched. Bhalu's own routed posts
+        # are already excluded at the start of this handler.
+        return
+
     # Keep the existing @Bhalu Hi statistics shortcut.
     if msg.text:
         bot_username = (context.bot.username or "").lower()
