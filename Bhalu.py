@@ -3772,6 +3772,12 @@ async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if old and old.get("mode") in ("collecting","delivering"):
         await msg.reply_text("⚠️ Warehouse ka ek process pehle se active hai. /storestatus dekhein.")
         return
+    pending_count = len(_wh_items(user.id))
+    if pending_count:
+        await msg.reply_text(
+            f"⚠️ Warehouse mein abhi {pending_count} undelivered media pade hain. Pehle /empty se deliver karein; naya /store purana data overwrite nahi karega."
+        )
+        return
     with db_ctx() as conn:
         conn.execute("DELETE FROM warehouse_items WHERE owner_id=?", (user.id,))
     _wh_update(user.id, source_chat_id=int(ts["source_chat_id"]), cursor_id=start_id,
@@ -3787,10 +3793,14 @@ async def cmd_empty(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("⚠️ /empty sirf Bhalu DM mein use karein.")
         return
     state = _wh_state(user.id)
-    if not state or state.get("mode") not in ("ready","paused","collecting") and not _wh_items(user.id):
-        await msg.reply_text("Warehouse khaali hai. Pehle /store chalayein.")
+    pending_items = _wh_items(user.id)
+    if not state or not pending_items:
+        await msg.reply_text("Warehouse khaali hai. Pehle /store chalayein aur collection complete hone dein.")
         return
-    if state and state.get("mode") == "collecting":
+    if state.get("mode") == "delivering":
+        await msg.reply_text("⚠️ Warehouse delivery pehle se chal rahi hai. /storestatus dekhein.")
+        return
+    if state.get("mode") == "collecting":
         await msg.reply_text("⏳ Collection abhi chal rahi hai. Collection complete hone ke baad /empty chalayein.")
         return
     with db_ctx() as conn:
@@ -3812,10 +3822,14 @@ async def on_wh_destination(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = _wh_state(user.id)
     if not state or not _wh_items(user.id):
         await q.answer("Warehouse khaali hai.", show_alert=True); return
+    if state.get("mode") == "delivering":
+        await q.answer("Delivery pehle se chal rahi hai.", show_alert=True); return
     try:
         member = await context.bot.get_chat_member(dest, context.bot.id)
         if member.status in ("left","kicked"):
             await q.answer("Bhalu is group mein nahi hai.", show_alert=True); return
+        if member.status == "restricted" and not getattr(member, "can_send_messages", False):
+            await q.answer("Bhalu ke paas group mein send permission nahi hai.", show_alert=True); return
         target = await context.bot.get_chat(dest)
     except TelegramError as e:
         await q.answer("Group access check failed. Bhalu ko group mein add karein.", show_alert=True); return
@@ -3850,7 +3864,8 @@ async def cmd_storestatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not is_owner(user.id) or update.effective_chat.type!="private": return
     st=_wh_state(user.id)
     if not st:
-        await msg.reply_text("Warehouse abhi setup nahi hua."); return
+        _wh_update(user.id, mode="idle", status="Ready")
+        st=_wh_state(user.id)
     pending=len(_wh_items(user.id))
     await msg.reply_text(
         f"📦 <b>Warehouse status</b>\nMode: <code>{esc(st.get('mode','idle'))}</code>\n"
@@ -3860,6 +3875,43 @@ async def cmd_storestatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def _wh_is_media(m):
     return bool(m.photo or m.video or m.document or m.animation or m.audio or m.voice or m.video_note or m.sticker)
+
+
+def _wh_missing_source_message(error):
+    value = str(error).lower()
+    return any(term in value for term in (
+        "message to forward not found", "message_id_invalid",
+        "message can't be forwarded", "message cannot be forwarded",
+        "protected content", "message is not modified",
+    ))
+
+
+def _wh_source_access_error(error):
+    value = str(error).lower()
+    return any(term in value for term in (
+        "chat not found", "bot was blocked", "kicked from",
+        "not enough rights", "have no rights", "peer_id_invalid",
+        "bot is not a member", "forbidden",
+    ))
+
+
+def _wh_missing_dm_item(error):
+    value = str(error).lower()
+    return any(term in value for term in (
+        "message to copy not found", "message_id_invalid",
+        "message to forward not found", "message can't be copied",
+    ))
+
+
+def _wh_destination_access_error(error):
+    value = str(error).lower()
+    return any(term in value for term in (
+        "chat not found", "bot was blocked", "kicked from",
+        "not enough rights", "have no rights", "forbidden",
+        "can't send messages", "cannot send messages",
+        "bot is not a member",
+    ))
+
 
 async def _wh_collect_worker(app, owner_id):
     while True:
@@ -3893,13 +3945,27 @@ async def _wh_collect_worker(app, owner_id):
         except RetryAfter as e:
             await asyncio.sleep(float(e.retry_after)+1); continue
         except TelegramError as e:
-            # Missing/deleted/protected message IDs are skipped; transient failures are retried.
-            if "message to forward not found" in str(e).lower() or "message_id_invalid" in str(e).lower() or "protected content" in str(e).lower():
+            if _wh_missing_source_message(e):
                 _wh_update(owner_id,cursor_id=mid+1,skipped=int(st.get("skipped",0))+1)
+                logger.info("Warehouse skipped unavailable source message owner=%s msg=%s: %s", owner_id, mid, e)
+            elif _wh_source_access_error(e):
+                _wh_update(owner_id,paused=1,status="Paused: source access required")
+                try:
+                    await app.bot.send_message(
+                        owner_id,
+                        f"⏸️ Warehouse collection pause kar di. Source group access/permissions issue hai.\nMessage ID: {mid}\nError: {esc(e)}\nAccess fix karke /storeresume chalayein."
+                    )
+                except TelegramError:
+                    pass
+                return
             else:
                 logger.warning("Warehouse collection retry owner=%s msg=%s: %s",owner_id,mid,e)
                 await asyncio.sleep(5)
                 continue
+        except Exception:
+            logger.exception("Unexpected warehouse collection error owner=%s msg=%s", owner_id, mid)
+            await asyncio.sleep(5)
+            continue
         await asyncio.sleep(0.05)
 
 async def _wh_deliver_worker(app, owner_id):
@@ -3936,8 +4002,37 @@ async def _wh_deliver_worker(app, owner_id):
         except RetryAfter as e:
             await asyncio.sleep(float(e.retry_after)+1); continue
         except TelegramError as e:
-            logger.warning("Warehouse delivery retry owner=%s source=%s: %s",owner_id,item["source_msg_id"],e)
-            await asyncio.sleep(5); continue
+            if _wh_missing_dm_item(e):
+                with db_ctx() as conn:
+                    conn.execute(
+                        "UPDATE warehouse_items SET delivered=2 WHERE owner_id=? AND source_msg_id=?",
+                        (owner_id, item["source_msg_id"]),
+                    )
+                _wh_update(owner_id, skipped=int(st.get("skipped", 0)) + 1)
+                logger.warning("Warehouse skipped missing DM copy owner=%s source=%s: %s", owner_id, item["source_msg_id"], e)
+                try:
+                    await app.bot.send_message(owner_id, f"⚠️ Warehouse ka ek DM item nahi mila, isliye skip kiya. Source message: {item['source_msg_id']}")
+                except TelegramError:
+                    pass
+            elif _wh_destination_access_error(e):
+                _wh_update(owner_id, paused=1, status="Paused: destination access required")
+                logger.error("Warehouse delivery paused; destination access issue owner=%s dest=%s: %s", owner_id, st.get("destination_chat_id"), e)
+                try:
+                    await app.bot.send_message(
+                        owner_id,
+                        f"⏸️ Warehouse delivery pause kar di. Destination group mein Bhalu ki send permission check karein.\nError: {esc(e)}\nPermission fix karke /storeresume chalayein."
+                    )
+                except TelegramError:
+                    pass
+                return
+            else:
+                logger.warning("Warehouse delivery retry owner=%s source=%s: %s",owner_id,item["source_msg_id"],e)
+                await asyncio.sleep(5)
+                continue
+        except Exception:
+            logger.exception("Unexpected warehouse delivery error owner=%s source=%s", owner_id, item["source_msg_id"])
+            await asyncio.sleep(5)
+            continue
         await asyncio.sleep(0.08)
 
 async def _wh_restore(app):
