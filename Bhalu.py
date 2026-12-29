@@ -194,8 +194,10 @@ def init_db():
         _add_column_if_missing(cur, "warehouse_state", "break_until INTEGER DEFAULT 0")
         cur.execute(""" CREATE TABLE IF NOT EXISTS warehouse_items (
             owner_id INTEGER NOT NULL, source_msg_id INTEGER NOT NULL, dm_msg_id INTEGER NOT NULL,
-            delivered INTEGER DEFAULT 0, PRIMARY KEY(owner_id,source_msg_id), UNIQUE(owner_id,dm_msg_id)
+            delivered INTEGER DEFAULT 0, size_bytes INTEGER,
+            PRIMARY KEY(owner_id,source_msg_id), UNIQUE(owner_id,dm_msg_id)
         ) """)
+        _add_column_if_missing(cur, "warehouse_items", "size_bytes INTEGER")
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS transfer_state ( user_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER ) """)
 
@@ -3752,7 +3754,10 @@ def _wh_update(owner_id, **fields):
 def _wh_items(owner_id):
     with db_ctx() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT * FROM warehouse_items WHERE owner_id=? AND delivered=0 ORDER BY source_msg_id",
+            """SELECT * FROM warehouse_items
+               WHERE owner_id=? AND delivered=0
+               ORDER BY CASE WHEN size_bytes IS NULL OR size_bytes<=0 THEN 1 ELSE 0 END,
+                        size_bytes ASC, source_msg_id ASC""",
             (owner_id,)).fetchall()]
 
 async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3877,6 +3882,24 @@ def _wh_is_media(m):
     return bool(m.photo or m.video or m.document or m.animation or m.audio or m.voice or m.video_note or m.sticker)
 
 
+def _wh_file_size(m):
+    """Return Telegram-reported media size in bytes, or None if unavailable."""
+    media = (
+        getattr(m, "document", None) or getattr(m, "video", None)
+        or getattr(m, "animation", None) or getattr(m, "audio", None)
+        or getattr(m, "voice", None) or getattr(m, "video_note", None)
+        or getattr(m, "sticker", None)
+    )
+    if media is not None:
+        size = getattr(media, "file_size", None)
+        return int(size) if size is not None else None
+    photos = getattr(m, "photo", None)
+    if photos:
+        size = getattr(photos[-1], "file_size", None)
+        return int(size) if size is not None else None
+    return None
+
+
 def _wh_missing_source_message(error):
     value = str(error).lower()
     return any(term in value for term in (
@@ -3935,8 +3958,12 @@ async def _wh_collect_worker(app, owner_id):
             copied=await app.bot.forward_message(chat_id=owner_id,from_chat_id=st["source_chat_id"],message_id=mid)
             if _wh_is_media(copied):
                 with db_ctx() as conn:
-                    conn.execute("INSERT OR IGNORE INTO warehouse_items(owner_id,source_msg_id,dm_msg_id,delivered) VALUES(?,?,?,0)",
-                                 (owner_id,mid,copied.message_id))
+                    conn.execute(
+                        """INSERT OR IGNORE INTO warehouse_items
+                           (owner_id,source_msg_id,dm_msg_id,delivered,size_bytes)
+                           VALUES(?,?,?,0,?)""",
+                        (owner_id, mid, copied.message_id, _wh_file_size(copied)),
+                    )
                 _wh_update(owner_id,collected=int(st.get("collected",0))+1,cursor_id=mid+1)
             else:
                 try: await copied.delete()
