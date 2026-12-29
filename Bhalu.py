@@ -2148,33 +2148,81 @@ async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== MEDIA TRANSFER ====================
-async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _transfer_boundary_context(update, context):
+    """Resolve the actor for transfer boundaries in groups and channels."""
     msg = update.effective_message
-    user = update.effective_user
     chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat:
+        return None, None, None
 
-    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
+    if chat.type == "channel":
+        # Channel posts do not expose the human author. Only the configured
+        # Bhalu owner may set boundaries, and that owner must be a channel admin.
+        actor_id = get_owner_id()
+        if not actor_id:
+            await msg.reply_text("⚠️ Bhalu owner set nahi hai. Pehle /setowner configure karein.")
+            return None, None, None
+        try:
+            member = await context.bot.get_chat_member(chat.id, actor_id)
+            if member.status not in ("administrator", "creator"):
+                await msg.reply_text("⚠️ Bhalu owner ko is channel ka admin hona zaroori hai.")
+                return None, None, None
+        except TelegramError:
+            await msg.reply_text("⚠️ Channel access check fail hua. Bhalu ko channel admin banayein.")
+            return None, None, None
+        return msg, chat, actor_id
+
+    if chat.type in ("group", "supergroup") and user and await is_user_admin(context, chat.id, user.id):
+        return msg, chat, user.id
+
+    return None, None, None
+
+
+def _transfer_boundary_message_id(msg, context):
+    if msg.reply_to_message:
+        return int(msg.reply_to_message.message_id)
+    # Channel posts may be standalone posts, so also accept an explicit ID:
+    # /setstart 12345 or /setend 67890
+    args = getattr(context, "args", None) or []
+    if args:
+        try:
+            return int(args[0])
+        except (TypeError, ValueError):
+            return None
+    raw = (msg.text or msg.caption or "").split()
+    if len(raw) > 1:
+        try:
+            return int(raw[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat, actor_id = await _transfer_boundary_context(update, context)
+    if not msg:
         return
-
-    if not msg.reply_to_message:
+    start_id = _transfer_boundary_message_id(msg, context)
+    if not start_id:
         await msg.reply_text(
-            "⚠️ Jis message se transfer shuru karna hai us par Reply karke <code>/setstart</code> likhein.",
+            "⚠️ Start message par reply karke /setstart bhejein, ya channel mein /setstart MESSAGE_ID use karein.",
             parse_mode="HTML",
         )
         return
 
-    start_id = msg.reply_to_message.message_id
     with db_ctx() as conn:
         conn.execute(
-            """ INSERT INTO transfer_state (user_id, source_chat_id, start_msg_id) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET source_chat_id = excluded.source_chat_id, start_msg_id = excluded.start_msg_id """,
-            (user.id, chat.id, start_id),
+            """ INSERT INTO transfer_state (user_id, source_chat_id, start_msg_id) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET source_chat_id = excluded.source_chat_id,
+                start_msg_id = excluded.start_msg_id """,
+            (actor_id, chat.id, start_id),
         )
 
     await safe_delete(msg)
-
     notice = await context.bot.send_message(
         chat_id=chat.id,
-        message_thread_id=msg.message_thread_id,
+        message_thread_id=getattr(msg, "message_thread_id", None),
         text=f"✅ Start ID saved: <code>{start_id}</code>",
         parse_mode="HTML",
     )
@@ -2183,45 +2231,54 @@ async def cmd_setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_setend(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    user = update.effective_user
-    chat = update.effective_chat
-
-    if chat.type not in ("group", "supergroup") or not await is_user_admin(context, chat.id, user.id):
+    msg, chat, actor_id = await _transfer_boundary_context(update, context)
+    if not msg:
         return
-
-    if not msg.reply_to_message:
+    end_id = _transfer_boundary_message_id(msg, context)
+    if not end_id:
         await msg.reply_text(
-            "⚠️ Jahan tak transfer karna hai us aakhiri message par Reply karke <code>/setend</code> likhein.",
+            "⚠️ Last message par reply karke /setend bhejein, ya channel mein /setend MESSAGE_ID use karein.",
             parse_mode="HTML",
         )
         return
 
     with db_ctx() as conn:
-        prev = conn.execute("SELECT source_chat_id FROM transfer_state WHERE user_id = ?", (user.id,)).fetchone()
+        prev = conn.execute("SELECT source_chat_id FROM transfer_state WHERE user_id = ?", (actor_id,)).fetchone()
         if prev and prev["source_chat_id"] and prev["source_chat_id"] != chat.id:
             await msg.reply_text(
-                "⚠️ <code>/setstart</code> kisi aur group me set kiya gaya tha! Dono same source group me set karein.",
+                "⚠️ <code>/setstart</code> kisi aur chat/channel mein set hai. Dono boundaries same source mein set karein.",
                 parse_mode="HTML",
             )
             return
-
-        end_id = msg.reply_to_message.message_id
         conn.execute(
-            """ INSERT INTO transfer_state (user_id, source_chat_id, end_msg_id) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET source_chat_id = excluded.source_chat_id, end_msg_id = excluded.end_msg_id """,
-            (user.id, chat.id, end_id),
+            """ INSERT INTO transfer_state (user_id, source_chat_id, end_msg_id) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET source_chat_id = excluded.source_chat_id,
+                end_msg_id = excluded.end_msg_id """,
+            (actor_id, chat.id, end_id),
         )
 
     await safe_delete(msg)
-
     notice = await context.bot.send_message(
         chat_id=chat.id,
-        message_thread_id=msg.message_thread_id,
-        text=f"✅ End ID saved: <code>{end_id}</code>\nAb destination group me jaakar <code>/transfer</code> chalayein.",
+        message_thread_id=getattr(msg, "message_thread_id", None),
+        text=f"✅ End ID saved: <code>{end_id}</code>\nAb Bhalu DM mein /store chalayein.",
         parse_mode="HTML",
     )
     await asyncio.sleep(4)
     await safe_delete(notice)
+
+
+async def on_channel_transfer_boundary(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """CommandHandler does not receive channel_post updates; route them explicitly."""
+    msg = update.channel_post
+    if not msg:
+        return
+    body = msg.text or msg.caption or ""
+    first = body.strip().split(maxsplit=1)[0].split("@", 1)[0].lower() if body.strip() else ""
+    if first == "/setstart":
+        await cmd_setstart(update, context)
+    elif first == "/setend":
+        await cmd_setend(update, context)
 
 
 def _save_transfer_job_db( target_chat_id: int, source_chat_id: int, start_id: int, end_id: int, current_id: int, transferred: int, skipped: int, status_msg_id: int, running: int = 1, delete_source: int = 0, ):
@@ -5313,6 +5370,7 @@ async def start_bot():
 
     app.add_handler(CommandHandler("setstart", cmd_setstart))
     app.add_handler(CommandHandler("setend", cmd_setend))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.COMMAND, on_channel_transfer_boundary))
     app.add_handler(CommandHandler("transfer", cmd_transfer))
     app.add_handler(CallbackQueryHandler(on_transfer_destination_callback, pattern="^xfer:select:"))
     app.add_handler(CallbackQueryHandler(on_transfer_confirmation_callback, pattern="^xfer:(confirm|cancel)$"))
