@@ -183,6 +183,19 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_spam_burst_window ON spam_burst_messages(chat_id,user_id,sent_at)")
         cur.execute(""" CREATE TABLE IF NOT EXISTS command_warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
 
+
+        cur.execute(""" CREATE TABLE IF NOT EXISTS warehouse_state (
+            owner_id INTEGER PRIMARY KEY, source_chat_id INTEGER DEFAULT 0,
+            cursor_id INTEGER DEFAULT 0, end_id INTEGER DEFAULT 0, mode TEXT DEFAULT 'idle',
+            paused INTEGER DEFAULT 0, destination_chat_id INTEGER DEFAULT 0,
+            batch_sent INTEGER DEFAULT 0, status TEXT DEFAULT '', skipped INTEGER DEFAULT 0,
+            collected INTEGER DEFAULT 0, delivered INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0
+        ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS warehouse_items (
+            owner_id INTEGER NOT NULL, source_msg_id INTEGER NOT NULL, dm_msg_id INTEGER NOT NULL,
+            delivered INTEGER DEFAULT 0, PRIMARY KEY(owner_id,source_msg_id), UNIQUE(owner_id,dm_msg_id)
+        ) """)
+
         cur.execute(""" CREATE TABLE IF NOT EXISTS transfer_state ( user_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS active_transfer_jobs ( target_chat_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER, current_msg_id INTEGER, transferred INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, status_msg_id INTEGER DEFAULT 0, running INTEGER DEFAULT 1 ) """)
@@ -1234,6 +1247,8 @@ async def relay_shield_chat_message(update: Update, context: ContextTypes.DEFAUL
         logger.warning("Shield chat delivery failed: %s", e)
         await msg.reply_text("⚠️ Message deliver nahi hua. Bhalu ko DM mein start karke dobara try karein.")
         return True
+
+    await _wh_restore(app)
 
     owner_id = get_owner_id()
     if owner_id:
@@ -3659,6 +3674,225 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
 
 
+
+# ==================== WAREHOUSE COLLECTION / DELIVERY ====================
+def _wh_state(owner_id):
+    with db_ctx() as conn:
+        row = conn.execute("SELECT * FROM warehouse_state WHERE owner_id=?", (owner_id,)).fetchone()
+        return dict(row) if row else None
+
+def _wh_update(owner_id, **fields):
+    allowed = {"source_chat_id","cursor_id","end_id","mode","paused","destination_chat_id","batch_sent","status","skipped","collected","delivered"}
+    fields = {k:v for k,v in fields.items() if k in allowed}
+    if not fields: return
+    with db_ctx() as conn:
+        old = conn.execute("SELECT owner_id FROM warehouse_state WHERE owner_id=?", (owner_id,)).fetchone()
+        if not old:
+            conn.execute("INSERT INTO warehouse_state(owner_id) VALUES(?)", (owner_id,))
+        cols = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(f"UPDATE warehouse_state SET {cols}, updated_at=? WHERE owner_id=?",
+                     (*fields.values(), int(time.time()), owner_id))
+
+def _wh_items(owner_id):
+    with db_ctx() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM warehouse_items WHERE owner_id=? AND delivered=0 ORDER BY source_msg_id",
+            (owner_id,)).fetchall()]
+
+async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not user or not is_owner(user.id): return
+    if chat.type != "private":
+        await msg.reply_text("⚠️ /store sirf Bhalu DM mein use karein.")
+        return
+    with db_ctx() as conn:
+        ts = conn.execute("SELECT * FROM transfer_state WHERE user_id=?", (user.id,)).fetchone()
+    if not ts or not ts["source_chat_id"] or not ts["start_msg_id"] or not ts["end_msg_id"]:
+        await msg.reply_text("Pehle source group mein reply karke /setstart aur /setend set karein.")
+        return
+    start_id, end_id = int(ts["start_msg_id"]), int(ts["end_msg_id"])
+    if start_id > end_id: start_id, end_id = end_id, start_id
+    old = _wh_state(user.id)
+    if old and old.get("mode") in ("collecting","delivering"):
+        await msg.reply_text("⚠️ Warehouse ka ek process pehle se active hai. /storestatus dekhein.")
+        return
+    with db_ctx() as conn:
+        conn.execute("DELETE FROM warehouse_items WHERE owner_id=?", (user.id,))
+    _wh_update(user.id, source_chat_id=int(ts["source_chat_id"]), cursor_id=start_id,
+               end_id=end_id, mode="collecting", paused=0, destination_chat_id=0,
+               batch_sent=0, status="Collecting", skipped=0, collected=0, delivered=0)
+    context.application.create_task(_wh_collect_worker(context.application, user.id))
+    await msg.reply_text(f"📦 <b>Warehouse collection started</b>\nSource range: <code>{start_id}–{end_id}</code>\n/setend se end ID process ke dauran bhi badal sakte ho.", parse_mode="HTML")
+
+async def cmd_empty(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not user or not is_owner(user.id): return
+    if chat.type != "private":
+        await msg.reply_text("⚠️ /empty sirf Bhalu DM mein use karein.")
+        return
+    state = _wh_state(user.id)
+    if not state or state.get("mode") not in ("ready","paused","collecting") and not _wh_items(user.id):
+        await msg.reply_text("Warehouse khaali hai. Pehle /store chalayein.")
+        return
+    if state and state.get("mode") == "collecting":
+        await msg.reply_text("⏳ Collection abhi chal rahi hai. Collection complete hone ke baad /empty chalayein.")
+        return
+    with db_ctx() as conn:
+        rows = conn.execute("SELECT chat_id,title FROM groups WHERE COALESCE(is_active,1)=1 ORDER BY title").fetchall()
+    if not rows:
+        await msg.reply_text("Koi registered destination group nahi mila. Bhalu ko group mein add karke /start karein.")
+        return
+    buttons = [[InlineKeyboardButton("👥 "+((r["title"] or str(r["chat_id"]))[:35]), callback_data=f"wh:dest:{r['chat_id']}")] for r in rows]
+    await msg.reply_text("📤 <b>Warehouse destination chunein</b>", reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+
+async def on_wh_destination(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    user = q.from_user
+    if not is_owner(user.id) or q.message.chat.type != "private":
+        await q.answer("Owner DM only.", show_alert=True); return
+    try: dest = int(q.data.split(":")[2])
+    except Exception:
+        await q.answer("Invalid group.", show_alert=True); return
+    state = _wh_state(user.id)
+    if not state or not _wh_items(user.id):
+        await q.answer("Warehouse khaali hai.", show_alert=True); return
+    try:
+        member = await context.bot.get_chat_member(dest, context.bot.id)
+        if member.status in ("left","kicked"):
+            await q.answer("Bhalu is group mein nahi hai.", show_alert=True); return
+        target = await context.bot.get_chat(dest)
+    except TelegramError as e:
+        await q.answer("Group access check failed. Bhalu ko group mein add karein.", show_alert=True); return
+    _wh_update(user.id, mode="delivering", paused=0, destination_chat_id=dest,
+               batch_sent=0, status="Delivering")
+    await q.edit_message_text(f"📤 Delivery started: <b>{esc(target.title or str(dest))}</b>\n60 media ke baad 10 minute break.", parse_mode="HTML")
+    context.application.create_task(_wh_deliver_worker(context.application, user.id))
+
+async def cmd_storepause(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user=update.effective_user; msg=update.effective_message
+    if not user or not is_owner(user.id) or update.effective_chat.type!="private": return
+    st=_wh_state(user.id)
+    if not st or st.get("mode") not in ("collecting","delivering"):
+        await msg.reply_text("Koi warehouse process active nahi hai."); return
+    _wh_update(user.id, paused=1, status="Paused")
+    await msg.reply_text("⏸️ Warehouse paused. /storeresume se continue hoga.")
+
+async def cmd_storeresume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user=update.effective_user; msg=update.effective_message
+    if not user or not is_owner(user.id) or update.effective_chat.type!="private": return
+    st=_wh_state(user.id)
+    if not st or st.get("mode") not in ("collecting","delivering"):
+        await msg.reply_text("Resume karne ke liye active warehouse job nahi hai."); return
+    _wh_update(user.id, paused=0, status=st["mode"].title())
+    context.application.create_task(_wh_collect_worker(context.application,user.id) if st["mode"]=="collecting" else _wh_deliver_worker(context.application,user.id))
+    await msg.reply_text("▶️ Warehouse resumed.")
+
+async def cmd_storestatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user=update.effective_user; msg=update.effective_message
+    if not user or not is_owner(user.id) or update.effective_chat.type!="private": return
+    st=_wh_state(user.id)
+    if not st:
+        await msg.reply_text("Warehouse abhi setup nahi hua."); return
+    pending=len(_wh_items(user.id))
+    await msg.reply_text(
+        f"📦 <b>Warehouse status</b>\nMode: <code>{esc(st.get('mode','idle'))}</code>\n"
+        f"Collected: <b>{st.get('collected',0)}</b>\nDelivered: <b>{st.get('delivered',0)}</b>\n"
+        f"Pending: <b>{pending}</b>\nSkipped: <b>{st.get('skipped',0)}</b>\n"
+        f"Paused: <b>{'Yes' if st.get('paused') else 'No'}</b>", parse_mode="HTML")
+
+def _wh_is_media(m):
+    return bool(m.photo or m.video or m.document or m.animation or m.audio or m.voice or m.video_note or m.sticker)
+
+async def _wh_collect_worker(app, owner_id):
+    while True:
+        st=_wh_state(owner_id)
+        if not st or st.get("mode")!="collecting": return
+        if st.get("paused"): await asyncio.sleep(2); continue
+        # Read live /setend and /setstart values so the ending boundary remains editable.
+        with db_ctx() as conn:
+            ts=conn.execute("SELECT * FROM transfer_state WHERE user_id=?",(owner_id,)).fetchone()
+        if ts and ts["source_chat_id"]==st["source_chat_id"] and ts["end_msg_id"]:
+            end_id=int(ts["end_msg_id"])
+            if ts["start_msg_id"]: _wh_update(owner_id,end_id=max(int(ts["start_msg_id"]),end_id))
+            st=_wh_state(owner_id)
+        mid=int(st.get("cursor_id") or 0); end_id=int(st.get("end_id") or 0)
+        if mid>end_id:
+            _wh_update(owner_id,mode="ready",status="Collection complete")
+            try: await app.bot.send_message(owner_id,f"✅ Collection complete.\nCollected: {st.get('collected',0)} | Skipped: {st.get('skipped',0)}\nAb /empty chalayein.")
+            except TelegramError: pass
+            return
+        try:
+            copied=await app.bot.forward_message(chat_id=owner_id,from_chat_id=st["source_chat_id"],message_id=mid)
+            if _wh_is_media(copied):
+                with db_ctx() as conn:
+                    conn.execute("INSERT OR IGNORE INTO warehouse_items(owner_id,source_msg_id,dm_msg_id,delivered) VALUES(?,?,?,0)",
+                                 (owner_id,mid,copied.message_id))
+                _wh_update(owner_id,collected=int(st.get("collected",0))+1,cursor_id=mid+1)
+            else:
+                try: await copied.delete()
+                except TelegramError: pass
+                _wh_update(owner_id,cursor_id=mid+1,skipped=int(st.get("skipped",0))+1)
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after)+1); continue
+        except TelegramError as e:
+            # Missing/deleted/protected message IDs are skipped; transient failures are retried.
+            if "message to forward not found" in str(e).lower() or "message_id_invalid" in str(e).lower() or "protected content" in str(e).lower():
+                _wh_update(owner_id,cursor_id=mid+1,skipped=int(st.get("skipped",0))+1)
+            else:
+                logger.warning("Warehouse collection retry owner=%s msg=%s: %s",owner_id,mid,e)
+                await asyncio.sleep(5)
+                continue
+        await asyncio.sleep(0.05)
+
+async def _wh_deliver_worker(app, owner_id):
+    while True:
+        st=_wh_state(owner_id)
+        if not st or st.get("mode")!="delivering": return
+        if st.get("paused"): await asyncio.sleep(2); continue
+        pending=_wh_items(owner_id)
+        if not pending:
+            _wh_update(owner_id,mode="complete",status="Delivery complete")
+            try: await app.bot.send_message(owner_id,"✅ Warehouse delivery complete. Saare successfully delivered DM copies delete kar diye gaye.")
+            except TelegramError: pass
+            return
+        if int(st.get("batch_sent") or 0)>=60:
+            _wh_update(owner_id,batch_sent=0,status="10-minute break")
+            try: await app.bot.send_message(owner_id,"⏸️ 60 media delivered. 10-minute break shuru.")
+            except TelegramError: pass
+            for _ in range(600):
+                cur=_wh_state(owner_id)
+                if not cur or cur.get("mode")!="delivering": return
+                if not cur.get("paused"): break
+                await asyncio.sleep(1)
+            for _ in range(600):
+                cur=_wh_state(owner_id)
+                if not cur or cur.get("mode")!="delivering": return
+                if cur.get("paused"): break
+                await asyncio.sleep(1)
+            continue
+        item=pending[0]
+        try:
+            sent=await app.bot.copy_message(chat_id=st["destination_chat_id"],from_chat_id=owner_id,message_id=item["dm_msg_id"])
+            try: await app.bot.delete_message(chat_id=owner_id,message_id=item["dm_msg_id"])
+            except TelegramError: logger.warning("Warehouse DM cleanup failed: %s",item["dm_msg_id"])
+            with db_ctx() as conn:
+                conn.execute("UPDATE warehouse_items SET delivered=1 WHERE owner_id=? AND source_msg_id=?",(owner_id,item["source_msg_id"]))
+            _wh_update(owner_id,delivered=int(st.get("delivered",0))+1,batch_sent=int(st.get("batch_sent",0))+1)
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after)+1); continue
+        except TelegramError as e:
+            logger.warning("Warehouse delivery retry owner=%s source=%s: %s",owner_id,item["source_msg_id"],e)
+            await asyncio.sleep(5); continue
+        await asyncio.sleep(0.08)
+
+async def _wh_restore(app):
+    with db_ctx() as conn:
+        rows=[dict(r) for r in conn.execute("SELECT owner_id,mode FROM warehouse_state WHERE mode IN ('collecting','delivering')").fetchall()]
+    for row in rows:
+        if row["mode"]=="collecting": app.create_task(_wh_collect_worker(app,row["owner_id"]))
+        else: app.create_task(_wh_deliver_worker(app,row["owner_id"]))
+
+
 # ==================== MAIN GROUP MESSAGE HANDLER ====================
 # ==================== START, STOP & RESTART RECOVERY ====================
 async def on_bot_startup(app: Application):
@@ -5069,6 +5303,13 @@ async def start_bot():
     app.add_handler(CommandHandler("setlinks", cmd_setlinks))
 
     app.add_handler(CommandHandler("setcount", cmd_setcount))
+
+    app.add_handler(CommandHandler("store", cmd_store))
+    app.add_handler(CommandHandler("empty", cmd_empty))
+    app.add_handler(CommandHandler("storepause", cmd_storepause))
+    app.add_handler(CommandHandler("storeresume", cmd_storeresume))
+    app.add_handler(CommandHandler("storestatus", cmd_storestatus))
+    app.add_handler(CallbackQueryHandler(on_wh_destination, pattern="^wh:dest:"))
 
     app.add_handler(CommandHandler("setstart", cmd_setstart))
     app.add_handler(CommandHandler("setend", cmd_setend))
