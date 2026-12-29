@@ -191,6 +191,7 @@ def init_db():
             batch_sent INTEGER DEFAULT 0, break_until INTEGER DEFAULT 0, status TEXT DEFAULT '', skipped INTEGER DEFAULT 0,
             collected INTEGER DEFAULT 0, delivered INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0
         ) """)
+        _add_column_if_missing(cur, "warehouse_state", "break_until INTEGER DEFAULT 0")
         cur.execute(""" CREATE TABLE IF NOT EXISTS warehouse_items (
             owner_id INTEGER NOT NULL, source_msg_id INTEGER NOT NULL, dm_msg_id INTEGER NOT NULL,
             delivered INTEGER DEFAULT 0, PRIMARY KEY(owner_id,source_msg_id), UNIQUE(owner_id,dm_msg_id)
