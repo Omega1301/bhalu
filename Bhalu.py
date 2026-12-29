@@ -44,7 +44,7 @@ DB_PATH = os.getenv("DB_PATH", "bhalu_bot.db")
 APP_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL", "")
 
 LONG_VIDEO_SECONDS = 20 * 60        # 20 minutes
-FLOOD_LIMIT = 4                     # 4 messages in 8 seconds = one flood strike
+FLOOD_LIMIT = 5                     # 5 text/sticker messages in 8 seconds
 FLOOD_WINDOW = 8                    # in seconds
 SCHEDULER_INTERVAL_SEC = 0          # No post-set cooldown; partial batches use a separate 60-second arrival timer
 AUTO_STATS_INTERVAL_SEC = 6 * 3600  # 6 hours
@@ -178,6 +178,9 @@ def init_db():
         cur.execute(""" CREATE TABLE IF NOT EXISTS media_items ( id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, item_type TEXT, unique_key TEXT, topic_id INTEGER, posted_msg_id INTEGER, is_admin INTEGER DEFAULT 0, UNIQUE(chat_id, item_type, unique_key) ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS spam_strikes (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, strikes INTEGER DEFAULT 0, PRIMARY KEY(chat_id,user_id)) """)
+        cur.execute(""" CREATE TABLE IF NOT EXISTS spam_burst_messages (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, sent_at REAL NOT NULL, PRIMARY KEY(chat_id,message_id)) """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_spam_burst_window ON spam_burst_messages(chat_id,user_id,sent_at)")
         cur.execute(""" CREATE TABLE IF NOT EXISTS command_warnings ( chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id) ) """)
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS transfer_state ( user_id INTEGER PRIMARY KEY, source_chat_id INTEGER, start_msg_id INTEGER, end_msg_id INTEGER ) """)
@@ -2743,7 +2746,7 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
     if operations_stopped():
         return False
     chat_id = grp["chat_id"]
-    if item_type == "photo":
+    if item_type in ("photo", "animation"):
         target_topic = grp.get("pics_topic")
         stat_col = "stats_pics"
     elif item_type == "sticker":
@@ -2795,6 +2798,8 @@ async def route_media_item( bot, grp: dict, item_type: str, unique_key: str, fil
             send_kwargs["parse_mode"] = "HTML"
         if item_type == "photo":
             sent = await bot.send_photo(photo=file_id, **send_kwargs)
+        elif item_type == "animation":
+            sent = await bot.send_animation(animation=file_id, **send_kwargs)
         elif item_type == "sticker":
             sent = await bot.send_sticker(sticker=file_id, **send_kwargs)
         elif send_as_document:
@@ -3655,238 +3660,6 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 # ==================== MAIN GROUP MESSAGE HANDLER ====================
-async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    chat = update.effective_chat
-    user = update.effective_user
-
-    if not msg or not user or user.id == context.bot.id or chat.type not in ("group", "supergroup"):
-        return
-
-    ensure_group(chat.id, chat.title or "Unnamed")
-    grp = get_group(chat.id)
-    sender_is_admin = await is_user_admin(context, chat.id, user.id)
-
-    text_content = msg.text or msg.caption or ""
-    thread_id = msg.message_thread_id
-    all_links = extract_all_links(msg, text_content)
-
-    # 0. HANDLE INTERACTIVE /setcount NUMERIC INPUT FROM ADMIN
-    pending = awaiting_input.get((chat.id, user.id))
-    if pending and pending.get("mode") == "setcount" and msg.text and sender_is_admin:
-        raw_num = msg.text.strip()
-        if raw_num.isdigit():
-            val = int(raw_num)
-            field = pending["field"]
-            update_group_field(chat.id, field, val)
-            awaiting_input.pop((chat.id, user.id), None)
-            await safe_delete(msg)
-
-            updated_grp = get_group(chat.id)
-            total = (
-                int(updated_grp.get("stats_pics") or 0)
-                + int(updated_grp.get("stats_videos") or 0)
-                + int(updated_grp.get("stats_long") or 0)
-            )
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=chat.id,
-                    message_id=pending["menu_msg_id"],
-                    text=(
-                        f"✅ Value updated!\n\n"
-                        f"🔢 <b>Initial / Historical Media Count Setup</b>\n"
-                        f"• <b>Total Media:</b> {total}\n"
-                        f"Agli category select karein ya <b>Done</b> dabayein:"
-                    ),
-                    reply_markup=build_setcount_keyboard(updated_grp),
-                    parse_mode="HTML",
-                )
-            except TelegramError:
-                await context.bot.send_message(
-                    chat_id=chat.id,
-                    text="✅ Count updated! Agli category select karein:",
-                    reply_markup=build_setcount_keyboard(updated_grp),
-                    parse_mode="HTML",
-                )
-            return
-        else:
-            await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).", parse_mode="HTML")
-            return
-
-    # Legacy moderation is superseded by the latest wrapper's unified strike system.
-    if False and not sender_is_admin:
-        # 1a. Har tarah ka Link block -> Delete + DM only the link to Group Owner + Per-user warning (3rd strike = BAN)
-        entities = list(msg.entities or ()) + list(msg.caption_entities or ())
-        has_entity_link = any(e.type in ("url", "text_link") for e in entities)
-        if all_links or has_entity_link or has_external_group_or_bot_link(text_content):
-            await safe_delete(msg)
-            dm_text = "\n".join(all_links) if all_links else text_content.strip()
-            if dm_text:
-                await notify_group_owner(context, chat.id, dm_text, parse_mode=None)
-            await issue_warning(update, context, chat.id, user, is_external_link=True)
-            return
-
-        # 1b. Repeated Message Check (Text + Caption)
-        # 3rd same msg -> 20 min mute | 5th same msg -> 1 day mute | 6th+ -> BAN
-        clean_txt = text_content.strip().lower()
-        if clean_txt:
-            key = (chat.id, user.id)
-            last_txt, rep_count = user_last_texts.get(key, ("", 0))
-            if clean_txt == last_txt:
-                rep_count += 1
-            else:
-                rep_count = 1
-            user_last_texts[key] = (clean_txt, rep_count)
-
-            mention = user.mention_html()
-            if rep_count == 3:
-                await safe_delete(msg)
-                try:
-                    until = datetime.now(timezone.utc) + timedelta(minutes=20)
-                    await context.bot.restrict_chat_member(
-                        chat_id=chat.id,
-                        user_id=user.id,
-                        permissions=ChatPermissions(can_send_messages=False),
-                        until_date=until,
-                    )
-                    await context.bot.send_message(
-                        chat_id=chat.id,
-                        message_thread_id=thread_id,
-                        text=f"⚠️🚨 {mention} <b>Bhai repeat mat kar, BHALU notice kar raha hai!</b> 🚨⚠️",
-                        parse_mode="HTML",
-                    )
-                except TelegramError as e:
-                    logger.error(f"3rd repeat mute failed in {chat.id} for {user.id}: {e}")
-                return
-            elif rep_count == 5:
-                await safe_delete(msg)
-                try:
-                    until = datetime.now(timezone.utc) + timedelta(days=1)
-                    await context.bot.restrict_chat_member(
-                        chat_id=chat.id,
-                        user_id=user.id,
-                        permissions=ChatPermissions(can_send_messages=False),
-                        until_date=until,
-                    )
-                    await context.bot.send_message(
-                        chat_id=chat.id,
-                        message_thread_id=thread_id,
-                        text=f"⚠️🚨 {mention} <b>Ab bas bhi kar! 😅</b> 🚨⚠️",
-                        parse_mode="HTML",
-                    )
-                except TelegramError as e:
-                    logger.error(f"5th repeat mute failed in {chat.id} for {user.id}: {e}")
-                return
-            elif rep_count >= 6:
-                await safe_delete(msg)
-                user_last_texts[key] = ("", 0)
-                try:
-                    await context.bot.send_message(
-                        chat_id=chat.id,
-                        message_thread_id=thread_id,
-                        text=f"🚫🔥 {mention} <b>Repeated spam ke liye group se ban kiya gaya!</b> 🔥🚫",
-                        parse_mode="HTML",
-                    )
-                    await context.bot.ban_chat_member(chat_id=chat.id, user_id=user.id, revoke_messages=False)
-                except TelegramError as ban_err:
-                    logger.error(f"6th repeat BAN FAILED in {chat.id} for {user.id}: {ban_err}")
-                return
-
-        # 1c. Flood Check
-        if not msg.media_group_id:
-            now_ts = time.time()
-            key = (chat.id, user.id)
-            timestamps = [t for t in user_timestamps.get(key, []) if now_ts - t <= FLOOD_WINDOW]
-            timestamps.append(now_ts)
-            user_timestamps[key] = timestamps
-
-            if len(timestamps) >= FLOOD_LIMIT:
-                user_timestamps[key] = []
-                await safe_delete(msg)
-                await issue_warning(update, context, chat.id, user, is_external_link=False)
-                return
-
-    # 2. @Bhalu Hi -> REPLY WITH GROUP STATISTICS
-    if msg.text:
-        bot_username = (context.bot.username or "").lower()
-        lowered = msg.text.strip().lower()
-        tagged_bot = (bot_username and f"@{bot_username}" in lowered) or ("@bhalu" in lowered)
-        if tagged_bot and re.search(r"\bhi\b", lowered):
-            stats_text = await format_group_stats_message(context, chat.id)
-            await msg.reply_text(stats_text, parse_mode="HTML")
-            return
-
-    # Media without a configured topic mapping is routed to General.
-    managed_topics = {
-        grp.get("pics_topic"),
-        grp.get("videos_topic"),
-        grp.get("long_videos_topic"),
-    }
-    managed_topics.discard(None)
-
-    # 3. HANDLE PHOTOS (caption stripped)
-    if msg.photo:
-        photo = msg.photo[-1]
-        await safe_delete(msg)
-        await route_media_item(
-            bot=context.bot,
-            grp=grp,
-            item_type="photo",
-            unique_key=photo.file_unique_id,
-            file_id=photo.file_id,
-            sender_is_admin=sender_is_admin,
-            fallback_general=True,
-        )
-        return
-
-    # 4. HANDLE VIDEOS (caption stripped)
-    if msg.video:
-        video = msg.video
-        is_long = (video.duration or 0) > LONG_VIDEO_SECONDS
-        item_type = "long_video" if is_long else "video"
-        await safe_delete(msg)
-        await route_media_item(
-            bot=context.bot,
-            grp=grp,
-            item_type=item_type,
-            unique_key=video.file_unique_id,
-            file_id=video.file_id,
-            sender_is_admin=sender_is_admin,
-            fallback_general=True,
-        )
-        return
-
-    # 5. UNIVERSAL TEXT ROUTING: every non-General forum topic -> General.
-    # This is intentionally NOT limited to Pics/Videos/Long Videos; any topic
-    # in any registered group follows the same rule. Copy first, delete only
-    # after a successful copy so a Telegram/API failure never loses the text.
-    if msg.text and thread_id not in (None, 1):
-        try:
-            copy_kwargs = {
-                "chat_id": chat.id,
-                "from_chat_id": chat.id,
-                "message_id": msg.message_id,
-                "message_thread_id": 1,
-            }
-            # Preserve the reply preview when Telegram accepts the original
-            # replied-to message as the reply target in General.
-            if msg.reply_to_message:
-                try:
-                    await context.bot.copy_message(
-                        **copy_kwargs,
-                        reply_to_message_id=msg.reply_to_message.message_id,
-                    )
-                except TelegramError:
-                    await context.bot.copy_message(**copy_kwargs)
-            else:
-                await context.bot.copy_message(**copy_kwargs)
-            await safe_delete(msg)
-        except TelegramError as e:
-            logger.warning(
-                f"Failed shifting text from topic {thread_id} to General in {chat.id}: {e}"
-            )
-
-
 # ==================== START, STOP & RESTART RECOVERY ====================
 async def on_bot_startup(app: Application):
     with db_ctx() as conn:
@@ -4988,306 +4761,149 @@ async def cmd_setcount(update, context):
         f'<b>Total:</b> {total}\nAage ke uploads automatically add honge.', parse_mode='HTML')
 
 
-_original_on_group_message = on_group_message
-
-async def on_group_message(update, context):
-    """Unified moderation, forwarded-media reposting, and topic-to-General routing."""
-    if operations_stopped():
-        return
-    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    all_links = extract_all_links(msg, msg.text or msg.caption or "") if msg else []
-    # Bhalu's own messages are the only link-whitelisted messages.
-    # All human senders are moderated, including group admins and the owner.
-    if not msg or not user or chat.type not in ("group", "supergroup") or user.id == context.bot.id:
-        return
-
-    ensure_group(chat.id, chat.title or "Unnamed", f"Auto-registered (seen user ID: {user.id})")
-    # Best-effort roster: Telegram Bot API does not expose a full member-list endpoint.
-    now_iso = datetime.now(timezone.utc).isoformat()
-    with db_ctx() as conn:
-        conn.execute(
-            """INSERT INTO known_group_members(chat_id,user_id,display_name,username,first_seen,last_seen)
-               VALUES(?,?,?,?,?,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET
-               display_name=excluded.display_name, username=excluded.username, last_seen=excluded.last_seen""",
-            (chat.id, user.id, user.full_name or user.first_name or "", user.username or "", now_iso, now_iso),
-        )
-        if msg.text and msg.text.strip() and not msg.text.lstrip().startswith("/"):
-            conn.execute(
-                "INSERT OR IGNORE INTO tracked_text_messages(chat_id,topic_id,message_id,user_id,created_at) VALUES(?,?,?,?,?)",
-                (chat.id, int(msg.message_thread_id or 0), msg.message_id, user.id, now_iso),
-            )
-        conn.execute(
-            """DELETE FROM tracked_text_messages WHERE chat_id=? AND message_id NOT IN
-               (SELECT message_id FROM tracked_text_messages WHERE chat_id=? ORDER BY message_id DESC LIMIT 5000)""",
-            (chat.id, chat.id),
-        )
-
-    pending_setup = awaiting_input.get((chat.id, user.id))
-    if pending_setup and pending_setup.get("mode") == "create_topics" and msg.text and await is_user_admin(context, chat.id, user.id):
-        names = [x.strip() for x in msg.text.splitlines() if x.strip()]
-        if len(names) != 4 or any(len(x) > 128 for x in names):
-            await msg.reply_text("⚠️ Chaar topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.")
-            return
-        labels = [("pics_topic", "pics_name"), ("videos_topic", "videos_name"), ("long_videos_topic", "long_videos_name"), ("sticker_topic", "sticker_name")]
-        made = []
-        try:
-            for name, (id_col, name_col) in zip(names, labels):
-                topic = await context.bot.create_forum_topic(chat_id=chat.id, name=name)
-                update_group_field(chat.id, id_col, topic.message_thread_id)
-                update_group_field(chat.id, name_col, name)
-                made.append(f"✅ {esc(name)}")
-            update_group_field(chat.id, "setup_mode", "topics")
-            awaiting_input.pop((chat.id, user.id), None)
-            await safe_delete(msg)
-            await context.bot.send_message(chat.id, "✨ <b>Topics created!</b>\n" + "\n".join(made), parse_mode="HTML")
-        except TelegramError as e:
-            await msg.reply_text(f"Topic create nahi ho paya: {esc(e)}", parse_mode="HTML")
-        return
-
-    grp_state = get_group(chat.id) or {}
-    no_topics_mode = (grp_state.get("setup_mode") == "skip")
-    sender_is_admin = await is_user_admin(context, chat.id, user.id)
-    body = msg.text or msg.caption or ""
-    links = extract_all_links(msg, body)
-    # Hidden links are returned by entities; catch common bare social handles/domains too.
-    has_link = bool(links) or has_external_group_or_bot_link(body)
-    if has_link:
-        await safe_delete(msg)
-        # Report link text to group owner without exempting admins or bots.
-        report = "\n".join(links) if links else body.strip()
-        if report:
-            await notify_group_owner(context, chat.id, report, parse_mode=None)
-        await issue_warning(update, context, chat.id, user, is_external_link=True)
-        return
-
-    # Scam phrases count in the same shared warning pool (admins are not link-exempt,
-    # but scam/spam/flood checks remain member-focused).
-    if not sender_is_admin and SCAM_REGEX.search(body):
-        await safe_delete(msg)
-        await issue_warning(update, context, chat.id, user)
-        return
-
-    # No Topics means no media reposting/topic routing; leave media in General.
-    if no_topics_mode and (msg.photo or msg.video or msg.sticker or msg.document or msg.animation or msg.audio or msg.voice or msg.video_note):
-        return
-
-    # Repeated identical text and flood violations share the same 3-strike counter.
-    if not sender_is_admin:
-        if msg.text and msg.text.strip():
-            clean = msg.text.strip().lower()
-            key = (chat.id, user.id)
-            last_text, repeats = user_last_texts.get(key, ("", 0))
-            repeats = repeats + 1 if clean == last_text else 1
-            user_last_texts[key] = (clean, repeats)
-            if repeats >= 3:
-                await safe_delete(msg)
-                await issue_warning(update, context, chat.id, user)
-                return
-        if not msg.media_group_id:
-            now_ts = time.time()
-            key = (chat.id, user.id)
-            timestamps = [t for t in user_timestamps.get(key, []) if now_ts - t <= FLOOD_WINDOW]
-            timestamps.append(now_ts)
-            user_timestamps[key] = timestamps
-            if len(timestamps) >= FLOOD_LIMIT:
-                user_timestamps[key] = []
-                await safe_delete(msg)
-                await issue_warning(update, context, chat.id, user)
-                return
-
-    media_obj = msg.video or (msg.photo[-1] if msg.photo else None)
-    if media_obj is not None and getattr(media_obj, "file_size", None) == 0:
-        await safe_delete(msg)
-        return
-
-    grp = get_group(chat.id) or {}
-    current_thread = msg.message_thread_id
-
-    # STRICT TOPIC CONTENT POLICY:
-    # General accepts text only. Each media topic accepts only its own media type.
-    # Wrong content is deleted, never silently moved into another topic.
-    general_thread = current_thread in (None, 1)
-    video_obj = msg.video
-    video_document = bool(
-        msg.document
-        and (getattr(msg.document, "mime_type", "") or "").lower().startswith("video/")
-    )
-    if msg.photo:
-        incoming_kind = "photo"
-    elif msg.sticker:
-        incoming_kind = "sticker"
-    elif video_obj or video_document:
-        media_for_duration = video_obj if video_obj else msg.document
-        incoming_kind = "long_video" if (getattr(media_for_duration, "duration", 0) or 0) > LONG_VIDEO_SECONDS else "video"
-    elif msg.text and msg.text.strip():
-        incoming_kind = "text"
-    else:
-        incoming_kind = "unsupported"
-
-    allowed_topic_by_kind = {
-        "photo": grp.get("pics_topic"),
-        "video": grp.get("videos_topic"),
-        "long_video": grp.get("long_videos_topic"),
-        "sticker": grp.get("sticker_topic"),
-    }
-
-    if general_thread:
-        if incoming_kind != "text":
-            await safe_delete(msg)
-            return
-    else:
-        matching_topic = allowed_topic_by_kind.get(incoming_kind)
-        if not matching_topic or current_thread != matching_topic:
-            await safe_delete(msg)
-            return
-        # Correctly placed media remains untouched. Bhalu's own routed posts
-        # are already excluded at the start of this handler.
-        return
-
-    # Keep the existing @Bhalu Hi statistics shortcut.
-    if msg.text:
-        bot_username = (context.bot.username or "").lower()
-        lowered = msg.text.strip().lower()
-        tagged_bot = (bot_username and f"@{bot_username}" in lowered) or ("@bhalu" in lowered)
-        if tagged_bot and re.search(r"\bhi\b", lowered):
-            await msg.reply_text(await format_group_stats_message(context, chat.id), parse_mode="HTML")
-            return
-
-    # Photos/videos are reposted with a clickable sender name. Approved Profile
-    # Shield members are represented by their alias, never their real name.
-    is_forwarded = bool(getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None))
-    # Keep sorted media labels minimal: sender name + media type only.
-    # Original captions are intentionally not copied into sorted topics.
-    with db_ctx() as conn:
-        shield_row = conn.execute("SELECT status,alias FROM profile_shield WHERE user_id=?", (user.id,)).fetchone()
-    display_name = user.full_name or user.first_name or "User"
-    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
-        display_name = shield_row["alias"]
-    if shield_row and shield_row["status"] == "approved" and shield_row["alias"]:
-        token = get_or_create_shield_chat_token(user.id)
-        bot_username = context.bot.username or ""
-        sender_link = (f'<a href="https://t.me/{bot_username}?start=shieldchat_{token}">'
-                       f'{esc(display_name)}</a>') if bot_username else esc(display_name)
-    else:
-        sender_link = f'<a href="tg://user?id={user.id}">{esc(display_name)}</a>'
-
-    # Plain text is reposted to General with the sender label. The source is
-    # deleted only after the repost succeeds; media routing remains separate.
-    if msg.text and msg.text.strip():
-        try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=f"{sender_link}: {esc(msg.text.strip())}",
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-            await safe_delete(msg)
-        except Exception as e:
-            logger.exception("Failed reposting text from topic %s in %s", current_thread, chat.id)
-            await notify_sorting_failure(
-                context, chat.id, chat.title, "General", "Text",
-                msg.message_id, f"{type(e).__name__}: {e}",
-            )
-        return
-
-    # Stickers always go to the dedicated Stickers topic, regardless of
-    # where an admin/owner or member originally posted them.
-    if msg.sticker:
-        sticker = msg.sticker
-        # Keep the source unless the repost succeeds.
-        ok = await route_media_item(
-            bot=context.bot, grp=grp, item_type="sticker",
-            unique_key=sticker.file_unique_id, file_id=sticker.file_id,
-            sender_is_admin=sender_is_admin, fallback_general=False,
-            caption=sender_link + ": Sticker",
-        )
-        if ok:
-            await safe_delete(msg)
-        else:
-            reason = sorting_failure_reasons.pop((chat.id, "sticker", sticker.file_unique_id), "Sticker could not be reposted.")
-            await notify_sorting_failure(context, chat.id, chat.title, grp.get("sticker_name") or "Stickers",
-                                         "Sticker", msg.message_id, reason)
-        return
-
-    clean_caption = f"{sender_link}: Photo"
-    if len(clean_caption) > 950:
-        clean_caption = clean_caption[:947] + "..."
-    if msg.photo:
-        photo = msg.photo[-1]
-        # If the photo is already in the configured Pics topic, leave it there.
-        # Do not repost it or delete the original message.
-        pics_topic = grp.get("pics_topic")
-        if pics_topic and current_thread == pics_topic:
-            return
-        # Delete the source only after Bhalu has reposted it successfully.
-        ok = await route_media_item(
-            bot=context.bot, grp=grp, item_type="photo",
-            unique_key=photo.file_unique_id, file_id=photo.file_id,
-            sender_is_admin=sender_is_admin, fallback_general=False,
-            caption=clean_caption,
-        )
-        if ok:
-            await safe_delete(msg)
-        else:
-            reason = sorting_failure_reasons.pop((chat.id, "photo", photo.file_unique_id), "Photo could not be reposted.")
-            await notify_sorting_failure(context, chat.id, chat.title, grp.get("pics_name") or "Pics",
-                                         "Photo", msg.message_id, reason)
-        return
-    # Telegram videos can arrive either as native video or as a video/* document.
-    # Native videos expose duration; document videos do not, so they go to Videos.
-    video_obj = msg.video
-    video_document = bool(
-        msg.document
-        and (getattr(msg.document, "mime_type", "") or "").lower().startswith("video/")
-    )
-    if video_obj or video_document:
-        media = video_obj if video_obj else msg.document
-        duration = getattr(media, "duration", 0) or 0
-        item_type = "long_video" if duration > LONG_VIDEO_SECONDS else "video"
-        target_topic = grp.get("long_videos_topic") if item_type == "long_video" else grp.get("videos_topic")
-        # If the item is already in its correct destination, leave it untouched.
-        if target_topic and current_thread == target_topic:
-            return
-        media_label = "Long video" if item_type == "long_video" else "Video"
-        media_caption = clean_caption.replace(": Photo", f": {media_label}")
-        ok = await route_media_item(
-            bot=context.bot, grp=grp, item_type=item_type,
-            unique_key=media.file_unique_id, file_id=media.file_id,
-            sender_is_admin=sender_is_admin, fallback_general=False,
-            caption=media_caption, send_as_document=video_document,
-        )
-        if ok:
-            await safe_delete(msg)
-        else:
-            topic_name = (grp.get("long_videos_name") or "Long Videos") if item_type == "long_video" else (grp.get("videos_name") or "Videos")
-            reason = sorting_failure_reasons.pop((chat.id, item_type, media.file_unique_id), "Video could not be reposted.")
-            await notify_sorting_failure(context, chat.id, chat.title, topic_name,
-                                         media_label, msg.message_id, reason)
-        return
-
-    # Unsupported content types are not allowed in the group. Keep the source
-    # message and report the failed routing attempt privately to the owner.
-    unsupported = (
-        ("Document", msg.document if not (msg.document and (getattr(msg.document, "mime_type", "") or "").lower().startswith("video/")) else None),
-        ("Animation/GIF", msg.animation),
-        ("Audio", msg.audio), ("Voice", msg.voice),
-        ("Video note", msg.video_note), ("Contact", msg.contact),
-        ("Location", msg.location), ("Venue", msg.venue),
-        ("Poll", msg.poll), ("Dice", msg.dice),
-    )
-    for unsupported_name, unsupported_value in unsupported:
-        if unsupported_value:
-            await notify_sorting_failure(context, chat.id, chat.title, "General",
-                                         unsupported_name, msg.message_id,
-                                         f"{unsupported_name} format is not supported by Bhalu sorting.")
-            return
-
-    await _original_on_group_message(update, context)
-
-
 async def on_edited_group_message(update, context):
     # Edited links/scams go through the exact same moderation/router path.
     await on_group_message(update, context)
+
+
+
+async def _register_spam_message(chat_id, user_id, message_id):
+    now_ts=time.time()
+    with db_ctx() as conn:
+        conn.execute("DELETE FROM spam_burst_messages WHERE sent_at < ?",(now_ts-FLOOD_WINDOW,))
+        conn.execute("INSERT OR IGNORE INTO spam_burst_messages(chat_id,user_id,message_id,sent_at) VALUES(?,?,?,?)",(chat_id,user_id,message_id,now_ts))
+        rows=conn.execute("SELECT message_id FROM spam_burst_messages WHERE chat_id=? AND user_id=? AND sent_at>=? ORDER BY sent_at",(chat_id,user_id,now_ts-FLOOD_WINDOW)).fetchall()
+        if len(rows)<FLOOD_LIMIT:return None
+        ids=[int(x["message_id"]) for x in rows]
+        conn.execute("DELETE FROM spam_burst_messages WHERE chat_id=? AND user_id=?",(chat_id,user_id))
+        conn.execute("""INSERT INTO spam_strikes(chat_id,user_id,strikes) VALUES(?,?,1) ON CONFLICT(chat_id,user_id) DO UPDATE SET strikes=strikes+1""",(chat_id,user_id))
+        strike=int(conn.execute("SELECT strikes FROM spam_strikes WHERE chat_id=? AND user_id=?",(chat_id,user_id)).fetchone()["strikes"])
+    return ids,strike
+
+
+async def _apply_spam_strike(context,chat,user,thread,strike):
+    mention=user.mention_html()
+    try:
+        if strike==1:
+            await context.bot.send_message(chat_id=chat.id,message_thread_id=thread,text=f"⚠️ {mention} <b>Spam warning: first strike.</b>",parse_mode="HTML")
+        elif strike==2:
+            until=datetime.now(timezone.utc)+timedelta(hours=1)
+            await context.bot.restrict_chat_member(chat_id=chat.id,user_id=user.id,permissions=ChatPermissions(can_send_messages=False),until_date=until)
+            await context.bot.send_message(chat_id=chat.id,message_thread_id=thread,text=f"🔇 {mention} <b>Second strike: 1-hour mute.</b>",parse_mode="HTML")
+        else:
+            await context.bot.send_message(chat_id=chat.id,message_thread_id=thread,text=f"🚫 {mention} <b>Repeated spam: permanently banned.</b>",parse_mode="HTML")
+            await context.bot.ban_chat_member(chat_id=chat.id,user_id=user.id,revoke_messages=False)
+    except TelegramError as e:
+        logger.warning("Spam action failed in %s for %s: %s",chat.id,user.id,e)
+
+
+async def on_group_message(update,context):
+    """Single sorting pipeline: General text only, media routed to its matching topic."""
+    if operations_stopped():return
+    msg,chat,user=update.effective_message,update.effective_chat,update.effective_user
+    if not msg or not user or not chat or chat.type not in ("group","supergroup") or user.id==context.bot.id:return
+    ensure_group(chat.id,chat.title or "Unnamed",f"Auto-registered (seen user ID: {user.id})")
+    grp=get_group(chat.id) or {}
+    admin=await is_user_admin(context,chat.id,user.id)
+    thread=msg.message_thread_id
+    general=thread in (None,1)
+    body=msg.text or msg.caption or ""
+    links=extract_all_links(msg,body)
+    has_link=bool(links) or has_external_group_or_bot_link(body)
+    now_iso=datetime.now(timezone.utc).isoformat()
+    with db_ctx() as conn:
+        conn.execute("""INSERT INTO known_group_members(chat_id,user_id,display_name,username,first_seen,last_seen) VALUES(?,?,?,?,?,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET display_name=excluded.display_name,username=excluded.username,last_seen=excluded.last_seen""",(chat.id,user.id,user.full_name or user.first_name or "",user.username or "",now_iso,now_iso))
+        if msg.text and msg.text.strip() and not msg.text.lstrip().startswith("/"):
+            conn.execute("INSERT OR IGNORE INTO tracked_text_messages(chat_id,topic_id,message_id,user_id,created_at) VALUES(?,?,?,?,?)",(chat.id,int(thread or 0),msg.message_id,user.id,now_iso))
+    if has_link:
+        await safe_delete(msg)
+        report="\n".join(links) if links else body.strip()
+        if report:await notify_group_owner(context,chat.id,report,parse_mode=None)
+        await issue_warning(update,context,chat.id,user,is_external_link=True)
+        return
+    if not admin and ((msg.text and msg.text.strip()) or msg.sticker):
+        burst=await _register_spam_message(chat.id,user.id,msg.message_id)
+        if burst:
+            ids,strike=burst
+            for mid in ids:
+                try:await context.bot.delete_message(chat_id=chat.id,message_id=mid)
+                except TelegramError:pass
+            await _apply_spam_strike(context,chat,user,thread,strike)
+            return
+    if not admin and SCAM_REGEX.search(body):
+        await safe_delete(msg);await issue_warning(update,context,chat.id,user);return
+    pending=awaiting_input.get((chat.id,user.id))
+    if pending and pending.get("mode")=="setcount" and msg.text and admin:
+        raw=msg.text.strip()
+        if not raw.isdigit():
+            await msg.reply_text("⚠️ Sirf valid number bhejein (jaise <code>250</code>).",parse_mode="HTML");return
+        update_group_field(chat.id,pending["field"],int(raw));awaiting_input.pop((chat.id,user.id),None);await safe_delete(msg)
+        updated=get_group(chat.id);total=sum(int(updated.get(k) or 0) for k in ("stats_pics","stats_videos","stats_long"))
+        try:await context.bot.edit_message_text(chat_id=chat.id,message_id=pending["menu_msg_id"],text=f"✅ Value updated!\n\n🔢 <b>Total Media:</b> {total}\nAgli category select karein ya <b>Done</b> dabayein:",reply_markup=build_setcount_keyboard(updated),parse_mode="HTML")
+        except TelegramError:await context.bot.send_message(chat_id=chat.id,text="✅ Count updated!",reply_markup=build_setcount_keyboard(updated),parse_mode="HTML")
+        return
+    pending=awaiting_input.get((chat.id,user.id))
+    if pending and pending.get("mode")=="create_topics" and msg.text and admin:
+        names=[x.strip() for x in msg.text.splitlines() if x.strip()]
+        if len(names)!=4 or any(len(x)>128 for x in names):
+            await msg.reply_text("⚠️ Chaar topic names alag-alag lines mein bhejein. Har naam 1–128 characters ka ho.");return
+        fields=[("pics_topic","pics_name"),("videos_topic","videos_name"),("long_videos_topic","long_videos_name"),("sticker_topic","sticker_name")]
+        made=[]
+        try:
+            for name,(id_col,name_col) in zip(names,fields):
+                topic=await context.bot.create_forum_topic(chat_id=chat.id,name=name)
+                update_group_field(chat.id,id_col,topic.message_thread_id);update_group_field(chat.id,name_col,name);made.append(f"✅ {esc(name)}")
+            update_group_field(chat.id,"setup_mode","topics");awaiting_input.pop((chat.id,user.id),None);await safe_delete(msg)
+            await context.bot.send_message(chat.id,"✨ <b>Topics created!</b>\n"+"\n".join(made),parse_mode="HTML")
+        except TelegramError as e:await msg.reply_text(f"Topic create nahi ho paya: {esc(e)}",parse_mode="HTML")
+        return
+    display=user.full_name or user.first_name or "User"
+    sender=f'<a href="tg://user?id={user.id}">{esc(display)}</a>'
+    if msg.text and msg.text.strip():
+        try:await context.bot.send_message(chat_id=chat.id,text=f"{sender}: {esc(msg.text.strip())}",parse_mode="HTML",disable_web_page_preview=True)
+        except Exception as e: 
+            logger.exception("Text sorting failed in %s/%s",chat.id,msg.message_id)
+            await notify_sorting_failure(context,chat.id,chat.title,"General","Text",msg.message_id,f"{type(e).__name__}: {e}")
+        finally:await safe_delete(msg)
+        return
+    if msg.photo:kind,media,target,name,label="photo",msg.photo[-1],grp.get("pics_topic"),grp.get("pics_name") or "Pics","Photo"
+    elif msg.animation:kind,media,target,name,label="animation",msg.animation,grp.get("pics_topic"),grp.get("pics_name") or "Pics","GIF"
+    elif msg.sticker:kind,media,target,name,label="sticker",msg.sticker,grp.get("sticker_topic"),grp.get("sticker_name") or "Stickers","Sticker"
+    elif msg.video or (msg.document and (getattr(msg.document,"mime_type","") or "").lower().startswith("video/")):
+        media=msg.video or msg.document
+        kind="long_video" if (getattr(media,"duration",0) or 0)>LONG_VIDEO_SECONDS else "video"
+        target=grp.get("long_videos_topic") if kind=="long_video" else grp.get("videos_topic")
+        name=(grp.get("long_videos_name") or "Long Videos") if kind=="long_video" else (grp.get("videos_name") or "Videos")
+        label="Long Video" if kind=="long_video" else "Video"
+    else:
+        if not general and (msg.document or msg.audio or msg.voice or msg.video_note):
+            await notify_sorting_failure(context,chat.id,chat.title,"General","Unsupported media",msg.message_id,"No destination topic configured.")
+        return
+    if target and thread==target:return
+    reason="Destination topic is not configured."
+    try:
+        if not target:raise RuntimeError(reason)
+        caption=f"{sender}: {label}"
+        if kind=="photo":await context.bot.send_photo(chat_id=chat.id,photo=media.file_id,message_thread_id=target,caption=caption,parse_mode="HTML")
+        elif kind=="animation":await context.bot.send_animation(chat_id=chat.id,animation=media.file_id,message_thread_id=target,caption=caption,parse_mode="HTML")
+        elif kind=="sticker":
+            await context.bot.send_message(chat_id=chat.id,message_thread_id=target,text=f"{sender}: Sticker",parse_mode="HTML")
+            await context.bot.send_sticker(chat_id=chat.id,sticker=media.file_id,message_thread_id=target)
+        elif msg.document and not msg.video:await context.bot.send_document(chat_id=chat.id,document=media.file_id,message_thread_id=target,caption=caption,parse_mode="HTML")
+        else:await context.bot.send_video(chat_id=chat.id,video=media.file_id,message_thread_id=target,caption=caption,parse_mode="HTML")
+        if kind in ("photo","animation"):increment_stat(chat.id,"stats_pics")
+        elif kind=="video":increment_stat(chat.id,"stats_videos")
+        elif kind=="long_video":increment_stat(chat.id,"stats_long")
+    except Exception as e:
+        reason=f"{type(e).__name__}: {e}"
+        logger.exception("Media sorting failed in %s/%s",chat.id,msg.message_id)
+        await notify_sorting_failure(context,chat.id,chat.title,name,label,msg.message_id,reason)
+    finally:
+        await safe_delete(msg)
+
+
+async def on_edited_group_message(update,context):
+    await on_group_message(update,context)
 
 
 
