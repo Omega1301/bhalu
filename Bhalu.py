@@ -1249,8 +1249,6 @@ async def relay_shield_chat_message(update: Update, context: ContextTypes.DEFAUL
         await msg.reply_text("⚠️ Message deliver nahi hua. Bhalu ko DM mein start karke dobara try karein.")
         return True
 
-    await _wh_restore(app)
-
     owner_id = get_owner_id()
     if owner_id:
         try:
@@ -3987,6 +3985,11 @@ async def on_bot_startup(app: Application):
                     delete_source=bool(job.get("delete_source", 0)),
                 )
             )
+
+    # Restore persisted warehouse jobs after Render restarts.
+    if not operations_stopped():
+        logger.info("Restoring persisted warehouse jobs.")
+        await _wh_restore(app)
 
     owner_id = get_owner_id()
     if owner_id:
