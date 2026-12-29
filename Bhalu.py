@@ -3783,6 +3783,8 @@ async def cmd_storeresume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st=_wh_state(user.id)
     if not st or st.get("mode") not in ("collecting","delivering"):
         await msg.reply_text("Resume karne ke liye active warehouse job nahi hai."); return
+    if not st.get("paused"):
+        await msg.reply_text("Warehouse already running hai."); return
     _wh_update(user.id, paused=0, status=st["mode"].title())
     context.application.create_task(_wh_collect_worker(context.application,user.id) if st["mode"]=="collecting" else _wh_deliver_worker(context.application,user.id))
     await msg.reply_text("▶️ Warehouse resumed.")
@@ -3807,7 +3809,7 @@ async def _wh_collect_worker(app, owner_id):
     while True:
         st=_wh_state(owner_id)
         if not st or st.get("mode")!="collecting": return
-        if st.get("paused"): await asyncio.sleep(2); continue
+        if st.get("paused"): return
         # Read live /setend and /setstart values so the ending boundary remains editable.
         with db_ctx() as conn:
             ts=conn.execute("SELECT * FROM transfer_state WHERE user_id=?",(owner_id,)).fetchone()
@@ -3848,7 +3850,7 @@ async def _wh_deliver_worker(app, owner_id):
     while True:
         st=_wh_state(owner_id)
         if not st or st.get("mode")!="delivering": return
-        if st.get("paused"): await asyncio.sleep(2); continue
+        if st.get("paused"): return
         pending=_wh_items(owner_id)
         if not pending:
             _wh_update(owner_id,mode="complete",status="Delivery complete")
