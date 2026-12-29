@@ -3774,7 +3774,7 @@ async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     start_id, end_id = int(ts["start_msg_id"]), int(ts["end_msg_id"])
     if start_id > end_id: start_id, end_id = end_id, start_id
     old = _wh_state(user.id)
-    if old and old.get("mode") in ("collecting","delivering"):
+    if old and old.get("mode") in ("collecting","delivering","collecting_delivering"):
         await msg.reply_text("⚠️ Warehouse ka ek process pehle se active hai. /storestatus dekhein.")
         return
     pending_count = len(_wh_items(user.id))
@@ -3799,14 +3799,11 @@ async def cmd_empty(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     state = _wh_state(user.id)
     pending_items = _wh_items(user.id)
-    if not state or not pending_items:
-        await msg.reply_text("Warehouse khaali hai. Pehle /store chalayein aur collection complete hone dein.")
+    if not state or (not pending_items and state.get("mode") != "collecting"):
+        await msg.reply_text("Warehouse khaali hai. Pehle /store chalayein.")
         return
-    if state.get("mode") == "delivering":
+    if state.get("mode") in ("delivering","collecting_delivering"):
         await msg.reply_text("⚠️ Warehouse delivery pehle se chal rahi hai. /storestatus dekhein.")
-        return
-    if state.get("mode") == "collecting":
-        await msg.reply_text("⏳ Collection abhi chal rahi hai. Collection complete hone ke baad /empty chalayein.")
         return
     with db_ctx() as conn:
         rows = conn.execute("SELECT chat_id,title FROM groups WHERE COALESCE(is_active,1)=1 ORDER BY title").fetchall()
@@ -3825,9 +3822,9 @@ async def on_wh_destination(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         await q.answer("Invalid group.", show_alert=True); return
     state = _wh_state(user.id)
-    if not state or not _wh_items(user.id):
+    if not state or (not _wh_items(user.id) and state.get("mode") != "collecting"):
         await q.answer("Warehouse khaali hai.", show_alert=True); return
-    if state.get("mode") == "delivering":
+    if state.get("mode") in ("delivering","collecting_delivering"):
         await q.answer("Delivery pehle se chal rahi hai.", show_alert=True); return
     try:
         member = await context.bot.get_chat_member(dest, context.bot.id)
@@ -3838,8 +3835,9 @@ async def on_wh_destination(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target = await context.bot.get_chat(dest)
     except TelegramError as e:
         await q.answer("Group access check failed. Bhalu ko group mein add karein.", show_alert=True); return
-    _wh_update(user.id, mode="delivering", paused=0, destination_chat_id=dest,
-               batch_sent=0, break_until=0, status="Delivering")
+    next_mode = "collecting_delivering" if state.get("mode") == "collecting" else "delivering"
+    _wh_update(user.id, mode=next_mode, paused=0, destination_chat_id=dest,
+               batch_sent=0, break_until=0, status="Collecting + delivering" if next_mode == "collecting_delivering" else "Delivering")
     await q.edit_message_text(f"📤 Delivery started: <b>{esc(target.title or str(dest))}</b>\n60 media ke baad 10 minute break.", parse_mode="HTML")
     context.application.create_task(_wh_deliver_worker(context.application, user.id))
 
@@ -3861,7 +3859,10 @@ async def cmd_storeresume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not st.get("paused"):
         await msg.reply_text("Warehouse already running hai."); return
     _wh_update(user.id, paused=0, status=st["mode"].title())
-    context.application.create_task(_wh_collect_worker(context.application,user.id) if st["mode"]=="collecting" else _wh_deliver_worker(context.application,user.id))
+    if st["mode"] in ("collecting","collecting_delivering"):
+        context.application.create_task(_wh_collect_worker(context.application,user.id))
+    if st["mode"] in ("delivering","collecting_delivering"):
+        context.application.create_task(_wh_deliver_worker(context.application,user.id))
     await msg.reply_text("▶️ Warehouse resumed.")
 
 async def cmd_storestatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3939,7 +3940,7 @@ def _wh_destination_access_error(error):
 async def _wh_collect_worker(app, owner_id):
     while True:
         st=_wh_state(owner_id)
-        if not st or st.get("mode")!="collecting": return
+        if not st or st.get("mode") not in ("collecting","collecting_delivering"): return
         if st.get("paused"): return
         # Read live /setend and /setstart values so the ending boundary remains editable.
         with db_ctx() as conn:
@@ -3950,7 +3951,11 @@ async def _wh_collect_worker(app, owner_id):
             st=_wh_state(owner_id)
         mid=int(st.get("cursor_id") or 0); end_id=int(st.get("end_id") or 0)
         if mid>end_id:
-            _wh_update(owner_id,mode="ready",status="Collection complete")
+            latest = _wh_state(owner_id) or {}
+            if latest.get("mode") == "collecting_delivering":
+                _wh_update(owner_id,mode="delivering",status="Collection complete; delivery continuing")
+            else:
+                _wh_update(owner_id,mode="ready",status="Collection complete")
             try: await app.bot.send_message(owner_id,f"✅ Collection complete.\nCollected: {st.get('collected',0)} | Skipped: {st.get('skipped',0)}\nAb /empty chalayein.")
             except TelegramError: pass
             return
@@ -3998,7 +4003,7 @@ async def _wh_collect_worker(app, owner_id):
 async def _wh_deliver_worker(app, owner_id):
     while True:
         st=_wh_state(owner_id)
-        if not st or st.get("mode")!="delivering": return
+        if not st or st.get("mode") not in ("delivering","collecting_delivering"): return
         if st.get("paused"): return
         break_until=int(st.get("break_until") or 0)
         if break_until > int(time.time()):
@@ -4009,6 +4014,9 @@ async def _wh_deliver_worker(app, owner_id):
             st=_wh_state(owner_id)
         pending=_wh_items(owner_id)
         if not pending:
+            if st.get("mode") == "collecting_delivering":
+                await asyncio.sleep(1)
+                continue
             _wh_update(owner_id,mode="complete",status="Delivery complete")
             try: await app.bot.send_message(owner_id,"✅ Warehouse delivery complete. Saare successfully delivered DM copies delete kar diye gaye.")
             except TelegramError: pass
@@ -4064,10 +4072,12 @@ async def _wh_deliver_worker(app, owner_id):
 
 async def _wh_restore(app):
     with db_ctx() as conn:
-        rows=[dict(r) for r in conn.execute("SELECT owner_id,mode FROM warehouse_state WHERE mode IN ('collecting','delivering')").fetchall()]
+        rows=[dict(r) for r in conn.execute("SELECT owner_id,mode FROM warehouse_state WHERE mode IN ('collecting','delivering','collecting_delivering')").fetchall()]
     for row in rows:
-        if row["mode"]=="collecting": app.create_task(_wh_collect_worker(app,row["owner_id"]))
-        else: app.create_task(_wh_deliver_worker(app,row["owner_id"]))
+        if row["mode"] in ("collecting","collecting_delivering"):
+            app.create_task(_wh_collect_worker(app,row["owner_id"]))
+        if row["mode"] in ("delivering","collecting_delivering"):
+            app.create_task(_wh_deliver_worker(app,row["owner_id"]))
 
 
 # ==================== MAIN GROUP MESSAGE HANDLER ====================
