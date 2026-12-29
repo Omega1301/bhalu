@@ -188,7 +188,7 @@ def init_db():
             owner_id INTEGER PRIMARY KEY, source_chat_id INTEGER DEFAULT 0,
             cursor_id INTEGER DEFAULT 0, end_id INTEGER DEFAULT 0, mode TEXT DEFAULT 'idle',
             paused INTEGER DEFAULT 0, destination_chat_id INTEGER DEFAULT 0,
-            batch_sent INTEGER DEFAULT 0, status TEXT DEFAULT '', skipped INTEGER DEFAULT 0,
+            batch_sent INTEGER DEFAULT 0, break_until INTEGER DEFAULT 0, status TEXT DEFAULT '', skipped INTEGER DEFAULT 0,
             collected INTEGER DEFAULT 0, delivered INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0
         ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS warehouse_items (
@@ -3682,7 +3682,7 @@ def _wh_state(owner_id):
         return dict(row) if row else None
 
 def _wh_update(owner_id, **fields):
-    allowed = {"source_chat_id","cursor_id","end_id","mode","paused","destination_chat_id","batch_sent","status","skipped","collected","delivered"}
+    allowed = {"source_chat_id","cursor_id","end_id","mode","paused","destination_chat_id","batch_sent","break_until","status","skipped","collected","delivered"}
     fields = {k:v for k,v in fields.items() if k in allowed}
     if not fields: return
     with db_ctx() as conn:
@@ -3720,7 +3720,7 @@ async def cmd_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.execute("DELETE FROM warehouse_items WHERE owner_id=?", (user.id,))
     _wh_update(user.id, source_chat_id=int(ts["source_chat_id"]), cursor_id=start_id,
                end_id=end_id, mode="collecting", paused=0, destination_chat_id=0,
-               batch_sent=0, status="Collecting", skipped=0, collected=0, delivered=0)
+               batch_sent=0, break_until=0, status="Collecting", skipped=0, collected=0, delivered=0)
     context.application.create_task(_wh_collect_worker(context.application, user.id))
     await msg.reply_text(f"📦 <b>Warehouse collection started</b>\nSource range: <code>{start_id}–{end_id}</code>\n/setend se end ID process ke dauran bhi badal sakte ho.", parse_mode="HTML")
 
@@ -3764,7 +3764,7 @@ async def on_wh_destination(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except TelegramError as e:
         await q.answer("Group access check failed. Bhalu ko group mein add karein.", show_alert=True); return
     _wh_update(user.id, mode="delivering", paused=0, destination_chat_id=dest,
-               batch_sent=0, status="Delivering")
+               batch_sent=0, break_until=0, status="Delivering")
     await q.edit_message_text(f"📤 Delivery started: <b>{esc(target.title or str(dest))}</b>\n60 media ke baad 10 minute break.", parse_mode="HTML")
     context.application.create_task(_wh_deliver_worker(context.application, user.id))
 
@@ -3851,6 +3851,13 @@ async def _wh_deliver_worker(app, owner_id):
         st=_wh_state(owner_id)
         if not st or st.get("mode")!="delivering": return
         if st.get("paused"): return
+        break_until=int(st.get("break_until") or 0)
+        if break_until > int(time.time()):
+            await asyncio.sleep(min(5, break_until-int(time.time())))
+            continue
+        if break_until:
+            _wh_update(owner_id, break_until=0, status="Delivering")
+            st=_wh_state(owner_id)
         pending=_wh_items(owner_id)
         if not pending:
             _wh_update(owner_id,mode="complete",status="Delivery complete")
@@ -3858,19 +3865,9 @@ async def _wh_deliver_worker(app, owner_id):
             except TelegramError: pass
             return
         if int(st.get("batch_sent") or 0)>=60:
-            _wh_update(owner_id,batch_sent=0,status="10-minute break")
+            _wh_update(owner_id,batch_sent=0,break_until=int(time.time())+600,status="10-minute break")
             try: await app.bot.send_message(owner_id,"⏸️ 60 media delivered. 10-minute break shuru.")
             except TelegramError: pass
-            for _ in range(600):
-                cur=_wh_state(owner_id)
-                if not cur or cur.get("mode")!="delivering": return
-                if not cur.get("paused"): break
-                await asyncio.sleep(1)
-            for _ in range(600):
-                cur=_wh_state(owner_id)
-                if not cur or cur.get("mode")!="delivering": return
-                if cur.get("paused"): break
-                await asyncio.sleep(1)
             continue
         item=pending[0]
         try:
