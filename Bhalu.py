@@ -172,6 +172,8 @@ def init_db():
         # Channels are stored separately: channels do not have forum topics or member moderation.
         cur.execute(""" CREATE TABLE IF NOT EXISTS channels ( chat_id INTEGER PRIMARY KEY, title TEXT, is_active INTEGER DEFAULT 1, added_by TEXT, joined_at TEXT, posts_total INTEGER DEFAULT 0, photos_total INTEGER DEFAULT 0, videos_total INTEGER DEFAULT 0, documents_total INTEGER DEFAULT 0, edited_total INTEGER DEFAULT 0, last_post_id INTEGER DEFAULT 0 ) """)
         cur.execute(""" CREATE TABLE IF NOT EXISTS channel_posts ( chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, media_type TEXT DEFAULT 'text', content_hash TEXT DEFAULT '', created_at TEXT, edited_at TEXT, PRIMARY KEY(chat_id, message_id) ) """)
+        # Persist the activation cutoff so edits to older posts stay untouched.
+        cur.execute("INSERT OR IGNORE INTO bot_config(key,value) VALUES(?,?)", ("channel_caption_remover_enabled_at", str(time.time())))
 
         cur.execute(""" CREATE TABLE IF NOT EXISTS media_items ( id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, item_type TEXT, unique_key TEXT, topic_id INTEGER, posted_msg_id INTEGER, is_admin INTEGER DEFAULT 0, UNIQUE(chat_id, item_type, unique_key) ) """)
 
@@ -5313,6 +5315,33 @@ def _channel_post_fingerprint(msg):
     return f"{_channel_post_kind(msg)}|{file_id}|{body}"[:4000]
 
 
+async def remove_future_channel_caption(msg, context):
+    """Remove captions only from channel media posted after this feature was first enabled."""
+    if not msg or not getattr(msg, "caption", None):
+        return False
+    try:
+        enabled_at = float(get_config("channel_caption_remover_enabled_at", "0"))
+    except (TypeError, ValueError):
+        enabled_at = 0
+    posted_at = msg.date.timestamp() if getattr(msg, "date", None) else 0
+    if not enabled_at or posted_at < enabled_at:
+        return False
+    try:
+        await context.bot.edit_message_caption(
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            caption="",
+        )
+        logger.info("CHANNEL CAPTION REMOVED: %s | %s", msg.chat_id, msg.message_id)
+        return True
+    except TelegramError as e:
+        logger.warning(
+            "Could not remove channel caption %s/%s. Check bot admin rights (can_edit_messages): %s",
+            msg.chat_id, msg.message_id, e,
+        )
+        return False
+
+
 async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if operations_stopped():
         return
@@ -5321,6 +5350,7 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg:
         return
     chat = msg.chat
+    await remove_future_channel_caption(msg, context)
     kind = _channel_post_kind(msg)
     fingerprint = _channel_post_fingerprint(msg)
     try:
@@ -5352,6 +5382,7 @@ async def on_edited_channel_post(update: Update, context: ContextTypes.DEFAULT_T
     msg = update.edited_channel_post
     if not msg:
         return
+    await remove_future_channel_caption(msg, context)
     kind = _channel_post_kind(msg)
     fingerprint = _channel_post_fingerprint(msg)
     try:
