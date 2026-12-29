@@ -3937,7 +3937,26 @@ def _wh_destination_access_error(error):
     ))
 
 
+def _wh_retry_delay(attempt):
+    """Bounded exponential backoff for transient warehouse failures."""
+    return min(60, 5 * (2 ** min(max(int(attempt) - 1, 0), 4)))
+
+
+async def _wh_retry_notice(app, owner_id, phase, attempt):
+    if attempt == 5:
+        try:
+            await app.bot.send_message(
+                owner_id,
+                f"⚠️ Warehouse {phase} mein repeated temporary error aa raha hai. "
+                "Transfer checkpoint par safe wait karke auto-retry karega; "
+                "successful items dobara queue nahi honge."
+            )
+        except TelegramError:
+            pass
+
+
 async def _wh_collect_worker(app, owner_id):
+    retry_attempt = 0
     while True:
         st=_wh_state(owner_id)
         if not st or st.get("mode") not in ("collecting","collecting_delivering"): return
@@ -3991,16 +4010,22 @@ async def _wh_collect_worker(app, owner_id):
                     pass
                 return
             else:
-                logger.warning("Warehouse collection retry owner=%s msg=%s: %s",owner_id,mid,e)
-                await asyncio.sleep(5)
+                retry_attempt += 1
+                logger.warning("Warehouse collection retry owner=%s msg=%s attempt=%s: %s", owner_id, mid, retry_attempt, e)
+                await _wh_retry_notice(app, owner_id, "collection", retry_attempt)
+                await asyncio.sleep(_wh_retry_delay(retry_attempt))
                 continue
         except Exception:
-            logger.exception("Unexpected warehouse collection error owner=%s msg=%s", owner_id, mid)
-            await asyncio.sleep(5)
+            retry_attempt += 1
+            logger.exception("Unexpected warehouse collection error owner=%s msg=%s attempt=%s", owner_id, mid, retry_attempt)
+            await _wh_retry_notice(app, owner_id, "collection", retry_attempt)
+            await asyncio.sleep(_wh_retry_delay(retry_attempt))
             continue
+        retry_attempt = 0
         await asyncio.sleep(0.05)
 
 async def _wh_deliver_worker(app, owner_id):
+    retry_attempt = 0
     while True:
         st=_wh_state(owner_id)
         if not st or st.get("mode") not in ("delivering","collecting_delivering"): return
@@ -4061,13 +4086,18 @@ async def _wh_deliver_worker(app, owner_id):
                     pass
                 return
             else:
-                logger.warning("Warehouse delivery retry owner=%s source=%s: %s",owner_id,item["source_msg_id"],e)
-                await asyncio.sleep(5)
+                retry_attempt += 1
+                logger.warning("Warehouse delivery retry owner=%s source=%s attempt=%s: %s", owner_id, item["source_msg_id"], retry_attempt, e)
+                await _wh_retry_notice(app, owner_id, "delivery", retry_attempt)
+                await asyncio.sleep(_wh_retry_delay(retry_attempt))
                 continue
         except Exception:
-            logger.exception("Unexpected warehouse delivery error owner=%s source=%s", owner_id, item["source_msg_id"])
-            await asyncio.sleep(5)
+            retry_attempt += 1
+            logger.exception("Unexpected warehouse delivery error owner=%s source=%s attempt=%s", owner_id, item["source_msg_id"], retry_attempt)
+            await _wh_retry_notice(app, owner_id, "delivery", retry_attempt)
+            await asyncio.sleep(_wh_retry_delay(retry_attempt))
             continue
+        retry_attempt = 0
         await asyncio.sleep(0.08)
 
 async def _wh_restore(app):
