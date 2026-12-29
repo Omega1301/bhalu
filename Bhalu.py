@@ -5370,7 +5370,7 @@ async def start_bot():
 
     app.add_handler(CommandHandler("setstart", cmd_setstart))
     app.add_handler(CommandHandler("setend", cmd_setend))
-    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.COMMAND, on_channel_transfer_boundary))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.COMMAND, on_channel_transfer_boundary), group=1)
     app.add_handler(CommandHandler("transfer", cmd_transfer))
     app.add_handler(CallbackQueryHandler(on_transfer_destination_callback, pattern="^xfer:select:"))
     app.add_handler(CallbackQueryHandler(on_transfer_confirmation_callback, pattern="^xfer:(confirm|cancel)$"))
