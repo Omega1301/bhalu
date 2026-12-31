@@ -2105,6 +2105,131 @@ async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(full_text[i : i + 4000], parse_mode="HTML")
 
 
+# ==================== OWNER GROUP / CHANNEL ACCESS ====================
+async def _owner_targets(kind):
+    table = "groups" if kind == "group" else "channels"
+    with db_ctx() as conn:
+        return [dict(row) for row in conn.execute(
+            f"SELECT chat_id,title FROM {table} WHERE is_active=1 ORDER BY title COLLATE NOCASE"
+        ).fetchall()]
+
+
+async def _send_owner_target_list(update, kind):
+    user = update.effective_user
+    if not user or not is_owner(user.id):
+        return
+    rows = await _owner_targets(kind)
+    label = "Groups" if kind == "group" else "Channels"
+    if not rows:
+        await update.effective_message.reply_text(f"Abhi Bhalu ke paas koi active {label.lower()} registered nahi hai.")
+        return
+    lines = [f"🐻 <b>Bhalu {label} ({len(rows)})</b>", ""]
+    for row in rows:
+        lines.append(f"• <b>{esc(row.get('title') or label[:-1])}</b>\n  ID: <code>{int(row['chat_id'])}</code>")
+    lines.append("\nInvite link: <code>/getlink CHAT_ID</code>")
+    lines.append("Recorded content DM: <code>/getcontent CHAT_ID</code>")
+    body = "\n".join(lines)
+    for offset in range(0, len(body), 3900):
+        await update.effective_message.reply_text(body[offset:offset + 3900], parse_mode="HTML")
+
+
+async def cmd_mygroups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _send_owner_target_list(update, "group")
+
+
+async def cmd_mychannels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _send_owner_target_list(update, "channel")
+
+
+async def cmd_getlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not is_owner(user.id):
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await msg.reply_text("Usage: <code>/getlink CHAT_ID</code>\nPehle /mygroups ya /mychannels dekhein.", parse_mode="HTML")
+        return
+    chat_id = int(context.args[0])
+    with db_ctx() as conn:
+        row = conn.execute(
+            "SELECT title FROM groups WHERE chat_id=? AND is_active=1 UNION ALL "
+            "SELECT title FROM channels WHERE chat_id=? AND is_active=1 LIMIT 1",
+            (chat_id, chat_id),
+        ).fetchone()
+    if not row:
+        await msg.reply_text("⚠️ Ye chat Bhalu ke active records mein nahi mili.")
+        return
+    try:
+        chat = await context.bot.get_chat(chat_id)
+        username = getattr(chat, "username", None)
+        if username:
+            link = f"https://t.me/{username}"
+        else:
+            invite = await context.bot.export_chat_invite_link(chat_id)
+            link = invite
+        await msg.reply_text(
+            f"🔗 <b>{esc(row['title'] or 'Chat')} ka link</b>\n{esc(link)}",
+            parse_mode="HTML", disable_web_page_preview=True,
+        )
+    except TelegramError as e:
+        logger.warning("Owner invite-link request failed for %s: %s", chat_id, e)
+        await msg.reply_text(
+            "⚠️ Link generate nahi hua. Private chat ke liye Bhalu ko admin aur invite-user permission chahiye; "
+            "channel/group ka invite-link restriction bhi check karein."
+        )
+
+
+async def cmd_getcontent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not is_owner(user.id):
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await msg.reply_text("Usage: <code>/getcontent CHAT_ID</code>\nPehle /mygroups ya /mychannels dekhein.", parse_mode="HTML")
+        return
+    chat_id = int(context.args[0])
+    with db_ctx() as conn:
+        is_group = conn.execute("SELECT 1 FROM groups WHERE chat_id=? AND is_active=1", (chat_id,)).fetchone()
+        is_channel = conn.execute("SELECT 1 FROM channels WHERE chat_id=? AND is_active=1", (chat_id,)).fetchone()
+        if is_channel:
+            rows = conn.execute(
+                "SELECT message_id FROM channel_posts WHERE chat_id=? ORDER BY message_id DESC LIMIT 10",
+                (chat_id,),
+            ).fetchall()
+        elif is_group:
+            rows = conn.execute(
+                "SELECT message_id FROM tracked_text_messages WHERE chat_id=? ORDER BY message_id DESC LIMIT 10",
+                (chat_id,),
+            ).fetchall()
+        else:
+            rows = []
+    if not is_group and not is_channel:
+        await msg.reply_text("⚠️ Ye chat Bhalu ke active records mein nahi mili.")
+        return
+    if not rows:
+        await msg.reply_text(
+            "Is chat ka koi retrievable recorded message nahi mila. Bhalu Telegram ki purani history ko "
+            "backfill/scan nahi kar sakta; sirf uske recorded aur abhi accessible messages copy ho sakte hain."
+        )
+        return
+    sent = 0
+    failed = 0
+    for row in reversed(rows):
+        try:
+            await context.bot.copy_message(
+                chat_id=msg.chat_id,
+                from_chat_id=chat_id,
+                message_id=int(row["message_id"]),
+            )
+            sent += 1
+        except TelegramError as e:
+            failed += 1
+            logger.info("Owner content copy skipped %s/%s: %s", chat_id, row["message_id"], e)
+    await msg.reply_text(
+        f"📨 <b>Content delivery complete</b>\nCopied: {sent}\nUnavailable/protected: {failed}\n"
+        "Note: ye latest recorded messages hain, complete chat history nahi.",
+        parse_mode="HTML",
+    )
+
+
 # ==================== SERVICE EVENTS (NAME LOCK + JOIN/LEAVE CLEANUP) ====================
 async def on_service_events(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -5513,6 +5638,10 @@ async def start_bot():
     app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(CommandHandler("silent", cmd_silent))
     app.add_handler(CommandHandler("groups", cmd_groups))
+    app.add_handler(CommandHandler("mygroups", cmd_mygroups))
+    app.add_handler(CommandHandler("mychannels", cmd_mychannels))
+    app.add_handler(CommandHandler("getlink", cmd_getlink))
+    app.add_handler(CommandHandler("getcontent", cmd_getcontent))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("lockname", cmd_lockname))
     app.add_handler(CommandHandler("setwelcome", cmd_setwelcome))
